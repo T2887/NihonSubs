@@ -2,8 +2,8 @@
 # 格式：VERSION=<语义版本号> APK=<下载地址> NOTE=<更新说明（可空）>
 # MODEL_URL=<模型包下载页；缺模型时 App 弹窗「去下载」打开它。换网盘只改这一行，不必重打包>
 # MODEL_CODE=<网盘提取码（可空）；有值时弹窗会显示并复制到剪贴板>
-VERSION=1.3.0
-APK=https://github.com/T2887/NihonSubs/releases/download/v1.3.0/NihonSubs-v1.3.0.apk
+VERSION=1.3.1
+APK=https://github.com/T2887/NihonSubs/releases/download/v1.3.1/NihonSubs-v1.3.1.apk
 MODEL_URL=https://pan.quark.cn/s/42530f352af0
 MODEL_CODE=GHXq
-NOTE=v1.3.0：翻译模型换成 gemma-4-E2B，译文质量更好（PC 对比 75 胜 93 平 31 负），安装包从 206MB 降到 58MB。翻译改 8 句一批送模型，个别句子再单独重试；修掉「服务假装就绪」导致首跑全是 [未译] 的问题。注意：模型包换成新的 asmr-models.zip（约 3.9GB，内含 gemma.gguf），老用户升级后要用 App 里「导入模型」重新导入，否则会提示缺 gemma.gguf。真机实测 30 秒样本整次 32 秒（其中 3.26GB 模型首次加载约 9 秒）。
+NOTE=v1.3.1：翻译改回逐句送模型（实测 1.4~1.8 秒/句，比上一版的批量请求更快也更准），30 秒样本整次 27 秒。修掉构建脚本漏同步 Rust 产物的问题（上一版装进去的是旧版翻译客户端）。模型包与 1.3.0 相同，已装 1.3.0 的用户直接覆盖安装即可，不用重新导入模型。

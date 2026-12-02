@@ -134,6 +134,12 @@ public class MainActivity extends Activity {
     private volatile boolean importingModels = false;
     /** 正在把模型从 /sdcard 搬到私有目录（搬的时候别让用户点开始，会报缺模型）。 */
     private volatile boolean migratingModels = false;
+    /** 正在下载新版 APK（别再起第二个下载）。 */
+    private volatile boolean apkUpdating = false;
+    /** 正在后台换入运行脚本补丁。 */
+    private volatile boolean envUpdating = false;
+    /** 已经下好、等用户去系统设置里授权「安装未知应用」的安装包；授权完回到前台自动接着装。 */
+    private File pendingInstallApk = null;
     private int curIdx = 0;
     private float fileProgress = 0f;
     private volatile boolean stopping = false;
@@ -1374,6 +1380,11 @@ public class MainActivity extends Activity {
         super.onResume();
         // 用户可能刚用数据线把模型拷进 models 目录再切回来，这里重新判一次
         refreshModelRow();
+        // 刚才因为没授权「安装未知应用」跳去了系统设置，回来若能装了就直接接着装
+        if (pendingInstallApk != null && Updater.canInstall(this)) {
+            final File f = pendingInstallApk;
+            ui.postDelayed(() -> launchInstaller(f), 300);
+        }
     }
 
     private LinearLayout statusRow() {
@@ -3254,53 +3265,163 @@ public class MainActivity extends Activity {
 
     /** 解析 latest.txt 并决定是否提示。latest.txt 用简单 key=value / URL 两种形式都支持。 */
     private void handleUpdateResult(String raw, final boolean manual) {
-        String remoteVer = null, apkUrl = null, note = null;
+        // 除了 VERSION/APK/NOTE，当前清单还带 APK_SIZE / APK_SHA256 / ASSETS_*（解析见 Updater.parse）
+        final Updater.Manifest mf = Updater.parse(raw);
         for (String line : raw.split("\n")) {
             line = line.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
-            if (line.regionMatches(true, 0, "VERSION=", 0, 8)) remoteVer = line.substring(8).trim();
-            else if (line.regionMatches(true, 0, "APK=", 0, 4)) apkUrl = line.substring(4).trim();
-            else if (line.regionMatches(true, 0, "NOTE=", 0, 5)) note = line.substring(5).trim();
-            else if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) remoteModelUrl = line.substring(10).trim();
+            if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) remoteModelUrl = line.substring(10).trim();
             else if (line.regionMatches(true, 0, "MODEL_CODE=", 0, 11)) remoteModelCode = line.substring(11).trim();
-            else if (remoteVer == null && !line.contains("=")) remoteVer = line; // 裸版本号
-            else if (apkUrl == null && (line.startsWith("http"))) apkUrl = line;
         }
-        if (remoteVer == null) return;
+        if (mf == null || mf.version == null || mf.version.isEmpty()) return;
+
+        // ① 运行脚本补丁（几百 KB）：不用重装 APK 就能修 run.sh / tokens.txt，先处理它
+        maybeEnvUpdate(mf, manual);
+
+        // ② APK：能下就在 App 内下，下完直接拉起系统安装器，不用再跳浏览器
         String local = "";
         try { local = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
         catch (Exception ignored) {}
         if (local.isEmpty()) return;
-        boolean newer = versionNewer(remoteVer, local);
-        // 同一新版本只提示一次（记住已提示的版本号）
-        String lastNotify = getSharedPreferences("update", MODE_PRIVATE).getString("notified", "");
-        if (newer && remoteVer.equals(lastNotify)) {
+        if (!versionNewer(mf.version, local)) {
             if (manual) toast("已是最新版本（" + local + "）");
             return;
         }
-        String msg;
-        if (newer) {
-            msg = "发现新版本 " + remoteVer + "（当前 " + local + "）\n"
-                 + (note != null && !note.isEmpty() ? note + "\n" : "")
-                 + "\n点击下方按钮到发布页下载安装包。";
-            final String fApkUrl = apkUrl;
-            final String fNav = "https://github.com/T2887/NihonSubs/releases/latest";
-            android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
-            b.setTitle("有新版本");
-            b.setMessage(msg);
-            b.setPositiveButton("去下载", (d, w) -> {
-                d.dismiss();
-                openUrl(fApkUrl != null ? fApkUrl : fNav);
-            });
-            b.setNegativeButton("以后再说", (d, w) -> d.dismiss());
-            try {
-                getSharedPreferences("update", MODE_PRIVATE).edit()
-                    .putString("notified", remoteVer).apply();
-                b.show();
-            } catch (Exception ignored) {}
-        } else if (manual) {
-            toast("已是最新版本（" + local + "）");
+        // 同一新版本只自动提示一次；用户手动点「检查更新」不受这个门槛限制
+        String lastNotify = getSharedPreferences("update", MODE_PRIVATE).getString("notified", "");
+        if (!manual && mf.version.equals(lastNotify)) return;
+
+        StringBuilder msg = new StringBuilder();
+        msg.append("发现新版本 ").append(mf.version).append("（当前 ").append(local).append("）");
+        if (mf.note != null && !mf.note.isEmpty()) msg.append('\n').append(mf.note);
+        msg.append('\n').append('\n')
+           .append("点「下载并安装」会在后台下载（支持断点续传），下完自动弹出安装器。");
+        if (mf.apkSize > 0) msg.append("安装包约 ").append(mf.apkSize / 1048576L).append(" MB。");
+
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("有新版本");
+        b.setMessage(msg.toString());
+        b.setPositiveButton("下载并安装", (d, w) -> { d.dismiss(); startApkUpdate(mf); });
+        b.setNegativeButton("以后再说", (d, w) -> d.dismiss());
+        try {
+            getSharedPreferences("update", MODE_PRIVATE).edit()
+                .putString("notified", mf.version).apply();
+            b.show();
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * App 内下载新版 APK。断点续传 + sha256 校验都在 Updater 里，这里只负责流程与提示。
+     * 下完先查「安装未知应用」权限：没授权就跳系统设置页，用户授权回来 onResume 接着装。
+     */
+    private void startApkUpdate(final Updater.Manifest mf) {
+        if (mf.apkUrl == null || mf.apkUrl.isEmpty()) {
+            toast("清单里没有安装包地址，改到发布页手动下载");
+            openUrl("https://github.com/T2887/NihonSubs/releases/latest");
+            return;
         }
+        if (apkUpdating) { toast("正在下载更新包，进度见日志"); return; }
+        apkUpdating = true;
+        appendLog("[更新] 开始下载 " + mf.version + " …");
+        final File dir = ApkProvider.apkDir(this);
+        final File apk = new File(dir, "update-" + mf.version + ".apk");
+        Thread t = new Thread(() -> {
+            String err = Updater.download(mf.apkUrl, apk, mf.apkSha, mf.apkSize,
+                    line -> appendLog("[更新] " + line));
+            apkUpdating = false;
+            if (err != null) {
+                appendLog("[更新] 下载失败：" + err);
+                appendLog("[更新] 可到发布页手动下载：https://github.com/T2887/NihonSubs/releases/latest");
+                ui.post(() -> toast("下载失败：" + err));
+                return;
+            }
+            appendLog("[更新] 下载完成并通过校验：" + apk.getName()
+                    + "（" + (apk.length() / 1048576L) + " MB）");
+            ui.post(() -> {
+                if (!Updater.canInstall(this)) { showInstallPermissionDialog(apk); return; }
+                launchInstaller(apk);
+            });
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Android 8+ 装 APK 要单独授权；直接跳到本应用的「安装未知应用」开关页。 */
+    private void showInstallPermissionDialog(final File apk) {
+        pendingInstallApk = apk;
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("需要一次授权");
+        b.setMessage("安装包已经下好了。请在系统设置里给 NihonSubs 打开「允许安装应用」，"
+                + "回来会自动继续安装。");
+        b.setPositiveButton("去授权", (d, w) -> {
+            d.dismiss();
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                toast("请到 设置→应用→NihonSubs 里打开安装权限");
+            }
+        });
+        b.setNegativeButton("稍后", (d, w) -> d.dismiss());
+        try { b.show(); } catch (Exception ignored) {}
+    }
+
+    /** 拉起系统安装器（走 ApkProvider 的 content:// Uri）。 */
+    private void launchInstaller(File apk) {
+        pendingInstallApk = null;
+        String err = Updater.startInstall(this, apk);
+        if (err != null) {
+            appendLog("[更新] 拉起安装器失败：" + err);
+            toast("安装失败：" + err);
+        } else {
+            appendLog("[更新] 已拉起系统安装器，按提示完成安装即可。");
+        }
+    }
+
+    /**
+     * 运行脚本热更新：latest.txt 的 ASSETS_URL 指向一个只含 run.sh / tokens.txt / silero_vad.onnx
+     * 的小 zip。改脚本不用发 APK —— 真正踩过坑的地方（内存闸、就绪判定）都在 run.sh 里。
+     */
+    private void maybeEnvUpdate(final Updater.Manifest mf, final boolean manual) {
+        if (mf.assetsUrl == null || mf.assetsUrl.isEmpty()
+                || mf.assetsVer == null || mf.assetsVer.isEmpty()) {
+            if (manual) toast("运行脚本：" + curAssetsVer());
+            return;
+        }
+        final String cur = curAssetsVer();
+        if (!Updater.assetsNewer(mf.assetsVer, cur)) {
+            if (manual) toast("运行脚本已是最新（" + cur + "）");
+            return;
+        }
+        if (busy) { appendLog("[更新] 正在处理文件，脚本补丁留到下次启动再更"); return; }
+        if (envUpdating) return;
+        envUpdating = true;
+        appendLog("[更新] 脚本升级到 " + mf.assetsVer + "（当前 " + cur + "）…");
+        Thread t = new Thread(() -> {
+            File zip = new File(ApkProvider.apkDir(this), "env-" + mf.assetsVer + ".zip");
+            String err = Updater.download(mf.assetsUrl, zip, mf.assetsSha, -1L,
+                    line -> appendLog("[更新] " + line));
+            if (err == null) {
+                err = Updater.applyEnvPatch(zip, binDir(), mf.assetsVer, line -> appendLog(line));
+            }
+            envUpdating = false;
+            if (err != null) {
+                appendLog("[更新] 脚本补丁未生效：" + err + "（继续用现有脚本）");
+                return;
+            }
+            appendLog("[更新] 脚本已升级到 " + mf.assetsVer + "，下次处理文件即生效。");
+            try { zip.delete(); } catch (Exception ignored) {}
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 当前实际生效的脚本版本：热更新留下的戳记比内置 ASSETS_VER 新，就用热更新的。 */
+    private String curAssetsVer() {
+        String hot = Updater.hotAssetsVersion(binDir());
+        if (hot == null || hot.isEmpty()) return ASSETS_VER;
+        long h = parseLong(hot.replaceAll("[^0-9]", ""));
+        long b = parseLong(ASSETS_VER.replaceAll("[^0-9]", ""));
+        return h >= b ? hot : ASSETS_VER;
     }
 
     /** 只认识 dot 分隔的语义版本号;不支持 <major.minor> 之外时退回按字符串相等比较。 */

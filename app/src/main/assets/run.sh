@@ -310,6 +310,23 @@ llama_pid() {
     echo $p | awk '{print $1}'
 }
 
+# 端口是否已被占用（LISTEN）。
+#   为什么要单独判端口：残留的 llama-server 可能属于**别的 uid**（比如我们手工 root 跑过），
+#   app 身份下 pidof 完全看不到它，但端口照样占着 → 新进程 bind 失败、0.03 秒就退出，
+#   llama.log 里只留一行 "couldn't bind HTTP server socket"，然后整个翻译阶段等满 120 秒作废。
+#   ss/netstat 在 Android 上未必有，/proc/net/tcp 一定有。
+port_listening() {
+    h=$(printf '%04X' "$PORT" 2>/dev/null)
+    [ -z "$h" ] && return 1
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$f" ] || continue
+        if awk -v p=":$h" '$4 == "0A" && index($2, p) == length($2) - length(p) + 1 { f = 1 } END { exit !f }' "$f" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 has_metrics() {
     command -v curl > /dev/null 2>&1 || return 1
     curl -s -m 2 "http://127.0.0.1:$PORT/metrics" 2>/dev/null | grep -q prompt_tokens_total
@@ -329,6 +346,9 @@ server_alive() {
     #   于是 `!= 200` 恒成立 —— 服务早就 listening（日志里有），run.sh 却等满
     #   120 秒报「翻译服务没就绪」，整段翻译作废。
     #   日志里有 "listening on" 就说明模型已加载完、端口已 bind，判据比 curl 硬。
+    if port_listening; then
+        return 0
+    fi
     if grep -q "listening on http" "$LLAMA_DIR/llama.log" 2>/dev/null; then
         return 0
     fi
@@ -341,6 +361,11 @@ server_alive() {
 
 start_llama() {
     cd "$LLAMA_DIR" || exit 1
+    # 端口已有人在监听就别再起一个（起了也会 bind 失败静默退出，见 port_listening 注释）
+    if port_listening; then
+        echo "      -> 端口 $PORT 已有翻译服务在跑，直接复用"
+        return 0
+    fi
     rm -f "$LLAMA_DIR/llama.log"
     # ASMR 风格 LoRA：直接打进 APK，装完就有，用户不用额外下载。
     # 实测（K30U，200 句 A/B）：质量高 3.25 个点，单句慢 14~17%（1.2s → 1.4s），
@@ -405,7 +430,10 @@ if [ "$LANG_JA" = "1" ]; then
     return 0
 fi
 LP=$(llama_pid)
-if [ -n "$LP" ] && server_alive; then
+if [ -z "$LP" ] && port_listening; then
+    # pidof 看不到的残留服务（比如手工 root 跑过的那次），端口占着就复用它
+    echo "[3/4] 端口 $PORT 已有翻译服务（进程不可见），直接复用"
+elif [ -n "$LP" ] && server_alive; then
     if has_metrics; then
         echo "[3/4] 翻译服务已在运行（复用，省一次模型加载）"
     elif command -v curl > /dev/null 2>&1; then

@@ -41,3 +41,6 @@ app/src/main/jniLibs/
 # 中小模型文件（silero VAD / token 表），随 APK 或手动放置
 app/src/main/assets/silero_vad.onnx
 app/src/main/assets/tokens.txt
+*.bak-*
+*.bak-old
+!app/**

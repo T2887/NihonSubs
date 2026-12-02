@@ -873,7 +873,14 @@ fn translate(port: u16, text: &str, temp: f64) -> Result<String, String> {
         "max_tokens": 320,
         // LoRA 的回合结束符是 hy 模板私有 token，采样器有时不认，会漏出 <|hy_ 或全角变体。
         // 没挂 LoRA 时这两个串不会出现，属于纯兜底。
-        "stop": ["<|hy_", "＜｜"],
+        //
+        // 2026-12-03 补 <|br>：挂上 v12a LoRA 后模型不出 EOS，而是把整套 hy 模板的
+        // 行分隔符 <|br> 当正文吐出来，一句一行地一直写到 max_tokens 才停。
+        // 实测（K30U，同一句 主人、いない間、寂しかったよ）：
+        //   无 LoRA → 9 token / finish_reason=stop / 2s；
+        //   有 LoRA（不论 DRY 开不开、SYSTEM 长短）→ 320 token / length / 37~74s。
+        // 字幕本来就只能是一行，在第一行结束处切断正是想要的结果。
+        "stop": ["<|br>", "＜|br＞", "<|hy_", "＜｜"],
         "stream": false
     })
     .to_string();

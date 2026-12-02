@@ -2023,7 +2023,7 @@ public class MainActivity extends Activity {
     }
 
     /** assets 里的 run.sh 有改动时 +1，老设备靠这个戳记重新解压。 */
-    private static final String ASSETS_VER = "v19";
+    private static final String ASSETS_VER = "v20";
 
     private boolean binReady() {
         return new File(binDir(), ".assets_" + ASSETS_VER).isFile()

@@ -659,6 +659,42 @@ fn lrc_out_path(srt_path: &str) -> String {
     }
 }
 
+/// whisper 在静音/纯音效段反复吐训练集里的 YouTube 结尾语。
+///
+/// PC 版同款拦截在 `d_语音识别.py` 的 `_TAIL_HALLUC`。安卓这边原来是空白：
+/// `trim_runaway` 只管「同一个片段重复 N 次」，管不了「整条就是一句套话」，
+/// 于是 30 秒一窗、一句「感谢您的视听」能安安稳稳写进字幕。
+///
+/// 判据是子串命中，不区分大小写，长度不设限——这类句子本来就没有正当用途。
+fn is_tail_halluc(s: &str) -> bool {
+    const PAT: [&str; 22] = [
+        "感谢您的视听",
+        "感谢您的收看",
+        "感谢您的观看",
+        "感谢您的收听",
+        "感谢收看",
+        "感谢观看",
+        "感谢收听",
+        "谢谢观看",
+        "谢谢收看",
+        "请订阅",
+        "订阅频道",
+        "订阅我的频道",
+        "点赞订阅",
+        "记得订阅",
+        "字幕由",
+        "字幕提供",
+        "amara.org",
+        "subtitles by",
+        "thanks for watching",
+        "ご視聴ありがとうございました",
+        "チャンネル登録",
+        "最后请记得订阅",
+    ];
+    let low = s.to_lowercase();
+    PAT.iter().any(|p| low.contains(&p.to_lowercase()))
+}
+
 /// LoRA 偶发复读（实测 200 句里有 2 句：「要高潮了~ 要高潮了~ …」「咻咻咻…」到 320 token 上限）。
 /// 两步兜底：①2~8 字片段连续重复 ≥4 次就截到第一次出现；②超长（>80 字）回退到最后一个标点。
 /// 正常字幕很少超过 40 字，所以先按长度门槛短路，避免误伤「哈哈哈」这类正常重复。
@@ -668,16 +704,24 @@ fn trim_runaway(s: &str) -> String {
         return s.to_string();
     }
     let n = ch.len();
-    for w in 2..=8usize {
+    // ★ 2026-11-26 对齐 PC 版 collapse_repeats 的判据：
+    //   单元 2~12 字、重复 ≥5 次、【且占正文 ≥50%】才折。
+    //
+    //   为什么要加「占比」这一条：原来只判「重复 ≥4 次」，会把 ASMR 的真实
+    //   表演折掉——「老师 喜欢 喜欢 喜欢 喜欢 喜欢」是台词不是刷屏，人工字幕
+    //   同位置也是「老師，喜歡，喜歡，喜歡…」。加了占比条件后，只有整条字幕
+    //   一半以上都在重复同一个东西才动手（PC 实测 06 素材那条
+    //   「小穴 高潮×54」112 字 → 折成 15 字，正常句子逐字不动）。
+    for w in 2..=12usize {
         let mut i = 0usize;
-        while i + w * 4 <= n {
+        while i + w * 5 <= n {
             let mut reps = 1usize;
             while i + w * (reps + 1) <= n && ch[i + w * reps..i + w * (reps + 1)] == ch[i..i + w] {
                 reps += 1;
             }
-            if reps >= 4 {
-                let out: String = ch[..i + w].iter().collect();
-                return out.trim_end().to_string();
+            if reps >= 5 && w * reps * 2 >= n {
+                let head: String = ch[..i + w].iter().collect();
+                return format!("{}…", head.trim_end());
             }
             i += 1;
         }
@@ -692,6 +736,129 @@ fn trim_runaway(s: &str) -> String {
         return head.trim_end().to_string();
     }
     s.to_string()
+}
+
+// ── 拟声词/专名 译前归一（移植自 PC v1.5 的 app/ono_fix.py）───────────────
+//
+// 为什么需要：小模型不认识生僻拟声词，输出会瞎猜——
+//   「コリコリコリ」→「揉搓揉搓揉搓」（应为 咯吱咯吱）
+//   「パクパク」    →「想舔舔」      （应为 一张一合）
+//   「ホームス君」  →「家里的君」    （应为 霍姆斯君）
+// 送进模型之前先换成中文，模型只要组句，不必认识它。
+// PC 侧 199 条金标准贪心解码 A/B：硬错误 26 条(13.1%) → 20 条(10.1%)，零额外耗时。
+//
+// 安全约束（必须保留）：假名基根要**连续重复 ≥2 次**才替换，否则
+// 「かり(借り)」「ぱん(パン/面包)」「こり(懲り)」「いく(行く)」这类普通词会被误伤。
+// 关闭开关：环境变量 ASMR_ONO_FIX=0。
+const ONO_ROOTS: &[(&str, &str)] = &[
+    // 撸 / 摩擦
+    ("しこ", "撸啊撸"), ("シコ", "撸啊撸"),
+    ("ぬる", "滑溜溜"), ("ヌル", "滑溜溜"),
+    ("とろ", "黏糊糊"), ("トロ", "黏糊糊"),
+    ("どろ", "黏稠"), ("ドロ", "黏稠"),
+    ("すり", "蹭啊蹭"), ("スリ", "蹭啊蹭"),
+    ("ぐり", "揉压"), ("グリ", "揉压"),
+    ("カリ", "用力刮磨"),
+    // 舔 / 吸
+    ("れろ", "舔啊舔"), ("レロ", "舔啊舔"),
+    ("ぺろ", "舔啊舔"), ("ペロ", "舔啊舔"),
+    ("ちゅぱ", "啵啵"), ("チュパ", "啵啵"),
+    ("じゅる", "吸溜吸溜"), ("ジュル", "吸溜吸溜"),
+    ("ぐちゅ", "咕啾咕啾"), ("グチュ", "咕啾咕啾"),
+    // 射精
+    ("びゅる", "噗噜噗噜"), ("ビュル", "噗噜噗噜"),
+    ("びゅく", "噗嗤噗嗤"), ("ビュク", "噗嗤噗嗤"),
+    ("ぴゅ", "咻咻"), ("ピュ", "咻咻"),
+    // 撞击
+    ("ぱん", "啪啪"), ("パン", "啪啪"),
+    ("ずぽ", "噗滋噗滋"), ("ズポ", "噗滋噗滋"),
+    // 身体反应
+    ("びく", "猛地一颤"), ("ビク", "猛地一颤"),
+    ("がち", "硬邦邦"), ("ガチ", "硬邦邦"),
+    ("かち", "硬邦邦"), ("カチ", "硬邦邦"),
+    ("ぞく", "酥麻"), ("ゾク", "酥麻"),
+    ("どき", "心跳加速"), ("ドキ", "心跳加速"),
+    ("むら", "心痒痒"), ("ムラ", "心痒痒"),
+    ("こり", "咯吱咯吱"), ("コリ", "咯吱咯吱"),
+    ("いく", "要去了"), ("イク", "要去了"),
+    // 其它
+    ("ぱく", "一张一合"), ("パク", "一张一合"),
+    ("わん", "狗狗"), ("ワン", "狗狗"),
+];
+
+// 专名 / 术语：出现一次就换
+const ONO_NAME: &[(&str, &str)] = &[
+    ("ホームス", "霍姆斯"),
+    ("オナホ", "飞机杯"),
+    ("オナサポ", "自慰支援"),
+    ("ザーメン", "精液"),
+    ("メスコピ", "雌性复制体"),
+    ("ドスケベ", "超色情"),
+];
+
+fn ono_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ASMR_ONO_FIX").map(|v| v != "0").unwrap_or(true))
+}
+
+/// 把一句日语里的拟声词/专名换成中文。返回 (归一后文本, 是否命中)。
+///
+/// 必须**整串**替换而不是逐词 replace：PC 第一版用 str.replace，
+/// `コリコリコリ` 被替成「咯吱咯吱コリ」，留了残渣。
+fn ono_fix(text: &str) -> (String, bool) {
+    if !ono_enabled() {
+        return (text.to_string(), false);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut hit = false;
+    let mut i = 0usize;
+    'outer: while i < text.len() {
+        let rest = &text[i..];
+
+        // 专名：取能匹配上的最长词（防止短词吃掉长词的前缀）
+        let mut best_name: Option<(usize, &str)> = None;
+        for (k, zh) in ONO_NAME {
+            if rest.starts_with(k) && best_name.map_or(true, |(bl, _)| k.len() > bl) {
+                best_name = Some((k.len(), zh));
+            }
+        }
+        if let Some((len, zh)) = best_name {
+            out.push_str(zh);
+            i += len;
+            hit = true;
+            continue 'outer;
+        }
+
+        // 基根：只有「连续重复 ≥2 次」才替换，取最长基根
+        let mut best: Option<(usize, usize, &str)> = None;
+        for (k, zh) in ONO_ROOTS {
+            if !rest.starts_with(k) {
+                continue;
+            }
+            let mut reps = 1usize;
+            let mut j = k.len();
+            while rest[j..].starts_with(k) {
+                reps += 1;
+                j += k.len();
+            }
+            if reps >= 2 && best.map_or(true, |(bl, _, _)| k.len() > bl) {
+                best = Some((k.len(), reps, zh));
+            }
+        }
+        match best {
+            Some((root_len, reps, zh)) => {
+                out.push_str(zh);
+                i += root_len * reps;
+                hit = true;
+            }
+            None => {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    (out, hit)
 }
 
 /// 对 127.0.0.1:port 发一次 /v1/chat/completions，返回 content。
@@ -755,14 +922,62 @@ fn translate(port: u16, text: &str, temp: f64) -> Result<String, String> {
         out.truncate(p);
         out = out.trim_end().to_string();
     }
+    // 整条就是一句结尾套话 —— 直接判死，交给上层丢掉这条字幕。
+    //
+    //   为什么不在这里返回空串交给调用方判断：调用方 currently 把空串
+    //   当正常结果写进 SRT（会变成一条空白字幕），所以用一个明显的标记，
+    //   由 translate() 的调用处识别后 continue。
+    if is_tail_halluc(&out) {
+        return Err("__TAIL_HALLUC__".to_string());
+    }
     out = trim_runaway(&out);
+    // 符号保留：日文原文有几个省略号、有没有爱心，译文缺的就补到句尾。
+    //
+    //   ASMR 语料实测（145,423 条）：76.8% 的参考译文含「…」，句尾最高频的
+    //   字符是「♡」（13,310 次），比「吧」（12,408）还多。但 1.8B 模型学不会
+    //   这些符号——120 条评测里参考有 ♡ 的占 14%、模型输出 0~1%。所以在
+    //   prompt 里要求没用，只能按原文计数补。规则见 keep_marks。
+    out = keep_marks(text, &out);
     Ok(out)
+}
+
+/// 按日文原文补译文缺失的符号（PC 版 light_translate.py 的 `_keep_marks` 同义）。
+///
+/// 只补不删、只补到句尾、不往句子中间插：
+///   · 「…」按原文计数补（原文 2 个译文 1 个，就再补 1 个）
+///   · 「♡」「♥」「♪」原文有、译文没有，补一个到句尾
+///
+/// 为什么不能交给模型：prompt 里硬写「保留省略号」能把输出里的占比从 8% 顶到
+/// 20%，但参考译文里只占 11%，加多了；♡ 和 ♪ 则完全出不来（0~1%）。
+fn keep_marks(jp: &str, zh: &str) -> String {
+    if zh.is_empty() {
+        return zh.to_string();
+    }
+    let src_ell = jp.matches('…').count();
+    let dst_ell = zh.matches('…').count();
+    let mut out = zh.to_string();
+    // 省略号：只补差额，且剥掉句尾已有的标点再补（避免「好的。…」）
+    if src_ell > dst_ell {
+        let need = src_ell - dst_ell;
+        let trimmed = out.trim_end_matches(['。', '，', '．', '！', '？', '!', '?', '、', '~', '〜']);
+        out = format!("{}{}", trimmed, "…".repeat(need));
+    }
+    // 爱心/音符：原文有、译文没有才补一个
+    for ch in ['♡', '♥', '♪'] {
+        if jp.contains(ch) && !zh.contains(ch) {
+            out = format!("{}{}", out.trim_end(), ch);
+        }
+    }
+    out
 }
 
 /// 一句翻译的重试封装。照 PC 版 v1.28.5 的教训：
 /// 只请求一次的话，超时或空串会一路抛到上层，用户看到的就是「有些话根本没翻译」。
 /// 后两次把 temperature 抬到 0.3 —— 第一次失败常常是模型卡在重复/空输出，
 /// 升温能跳出来。
+/// 尾部套话的哨兵错误：translate_retry 见到它**不重试**，直接原样上抛。
+const ERR_TAIL: &str = "__TAIL_HALLUC__";
+
 fn translate_retry(port: u16, text: &str) -> Result<String, String> {
     let mut last = String::from("未知错误");
     for attempt in 0..3u64 {
@@ -968,20 +1183,35 @@ fn main() {
     let mut srt = String::new();
     let mut lrc = String::new();
     let mut failed = 0usize;
+    // 拟声词/专名归一的命中段数（只用于收尾日志，方便验证是否真的生效）
+    let mut ono_hits = 0usize;
     // App 侧「共 N 段 / 第 k 段」与进度条靠这个文件：每处理完一段覆盖写一次
     // 格式："<已处理> <总数>"。没设环境变量就不写（命令行手跑时无副作用）。
     let prog_path = std::env::var("ASMR_PROGRESS").ok();
     // App 侧「字幕内容实时预览」：每翻完一句就往这个文件追加一行，
     // 格式 "<start>\t<end>\t<原文>\t<译文>"。最终 srt/lrc 仍在循环结束后一次落盘，
     // 所以这个文件是翻译阶段唯一能让 App 看到内容的东西。
+    // 结尾套话丢弃计数（见 is_tail_halluc）
+    let mut dropped_tail = 0usize;
     let mut prev_file = std::env::var("ASMR_PREVIEW")
         .ok()
         .and_then(|p| fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let total = segs.len();
     for (n, s) in segs.iter().enumerate() {
         let zh = if do_translate {
-            match translate_retry(port, &s.text) {
+            // 送模型前把拟声词/专名换成中文（见 ono_fix）
+            let (ja_fixed, ono_hit) = ono_fix(&s.text);
+            if ono_hit {
+                ono_hits += 1;
+            }
+            match translate_retry(port, &ja_fixed) {
                 Ok(t) => t,
+                // 结尾套话幻觉：这条不写字幕。见 is_tail_halluc 的注释。
+                Err(e) if e == ERR_TAIL => {
+                    dropped_tail += 1;
+                    eprintln!("  [{}] 结尾套话幻觉，丢弃这条: {}", n + 1, s.text);
+                    continue;
+                }
                 Err(e) => {
                     failed += 1;
                     eprintln!("  [{}] 翻译失败（已重试 3 次）: {e}", n + 1);
@@ -1038,6 +1268,15 @@ fn main() {
         el / segs.len() as f64,
         output
     );
+    if ono_hits > 0 {
+        eprintln!(
+            "拟声词/专名归一命中 {} / {} 段（送模型前已替换成中文）",
+            ono_hits, total
+        );
+    }
+    if dropped_tail > 0 {
+        eprintln!("其中 {} 条是结尾套话幻觉，已丢弃（见 is_tail_halluc）", dropped_tail);
+    }
     if failed > 0 {
         eprintln!(
             "注意：{} / {} 条翻译失败（已在字幕里标 [未译]，可重跑该文件）",
@@ -1051,4 +1290,40 @@ fn main() {
 
 
 
+}
+
+#[cfg(test)]
+mod ono_tests {
+    use super::*;
+
+    #[test]
+    fn roots_need_two_repeats() {
+        // 普通词：かり(借り) / パン(面包) / いく(行く) / こり(懲り) 单次出现不许动
+        assert_eq!(ono_fix("かり").0, "かり");
+        assert_eq!(ono_fix("パン").0, "パン");
+        assert_eq!(ono_fix("いく").0, "いく");
+        assert_eq!(ono_fix("こり").0, "こり");
+    }
+
+    #[test]
+    fn roots_replace_whole_run() {
+        assert_eq!(ono_fix("コリコリ").0, "咯吱咯吱");
+        // 整串替换：三个基根也只输出一次中文，不留「コリ」残渣
+        assert_eq!(ono_fix("コリコリコリ").0, "咯吱咯吱");
+        assert_eq!(ono_fix("ぱんぱん").0, "啪啪");
+        assert_eq!(ono_fix("あ、コリコリコリって").0, "あ、咯吱咯吱って");
+    }
+
+    #[test]
+    fn names_replace_once() {
+        assert_eq!(ono_fix("ホームス君").0, "霍姆斯君");
+        assert_eq!(ono_fix("オナホ").0, "飞机杯");
+    }
+
+    #[test]
+    fn plain_text_untouched() {
+        let s = "今日はいい天気ですね。";
+        assert_eq!(ono_fix(s).0, s);
+        assert!(!ono_fix(s).1);
+    }
 }

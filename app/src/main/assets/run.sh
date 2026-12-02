@@ -323,10 +323,19 @@ has_metrics() {
 #   · 模型还在加载 → 有的版本会先 bind 端口再返回 503，此时 curl 退出码仍是 0，
 #     所以**不能只看退出码**（实测出现过「等了 1s 就报就绪」的假就绪）
 server_alive() {
+    # 2026-11-26：日志判据优先。
+    #   实测（K30U / Android 12 / run-as 身份）curl 明明在 /system/bin/curl，
+    #   但 `curl -w '%{http_code}'` 在 adb shell 的 2 KB 行缓冲下拿回来是空串，
+    #   于是 `!= 200` 恒成立 —— 服务早就 listening（日志里有），run.sh 却等满
+    #   120 秒报「翻译服务没就绪」，整段翻译作废。
+    #   日志里有 "listening on" 就说明模型已加载完、端口已 bind，判据比 curl 硬。
+    if grep -q "listening on http" "$LLAMA_DIR/llama.log" 2>/dev/null; then
+        return 0
+    fi
     if command -v curl > /dev/null 2>&1; then
         [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/health" 2>/dev/null)" = "200" ]
     else
-        grep -q "listening on" "$LLAMA_DIR/llama.log" 2>/dev/null
+        return 1
     fi
 }
 
@@ -336,13 +345,21 @@ start_llama() {
     # ASMR 风格 LoRA：直接打进 APK，装完就有，用户不用额外下载。
     # 实测（K30U，200 句 A/B）：质量高 3.25 个点，单句慢 14~17%（1.2s → 1.4s），
     # 远低于 PC 端的 2.4 倍 —— 因为层权重走的是 CPU 回退路径，本来就没占什么便宜。
+    #
+    # 2026-11-26：模型换成 v12a（14.5 万条语料重训）。PC 端 120 条固定评测集上
+    #   相似度 0.4846→0.5364、字符 F1 0.3242→0.3577。旧包一直是 v5 之前的版本。
     LORA="$W/hy-mt2-asmr-lora.gguf"
     LORA_ARGS=""
     if [ -f "$LORA" ]; then
         LORA_ARGS="--lora $LORA"
     fi
+    # DRY 采样（PC 端实测有效，替代无效的 repeat-penalty）。
+    #   PC 6 条退化用例：repeat-penalty 1.1 对「やめて×12」反而从 36 字涨到 214 字；
+    #   DRY 0.8 压到 16 字，且正常句输出逐字不变（120 条评测 f1 完全相同）。
+    #   --dry-allowed-length 2 是为了不误压「嘿嘿」「嗯嗯」这类真实重复。
+    DRY_ARGS="--dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 64"
     nohup $NICE $TASKSET "$BIN_LLAMA" --model "$MODEL_DIR/hy.gguf" \
-        --host 127.0.0.1 --port $PORT -c 4096 -np 1 $LORA_ARGS \
+        --host 127.0.0.1 --port $PORT -c 4096 -np 1 $LORA_ARGS $DRY_ARGS \
         --no-webui --metrics -t $THREADS \
         > "$LLAMA_DIR/llama.log" 2>&1 < /dev/null &
     # 就绪判据：端口能应答 /health。

@@ -2,8 +2,8 @@
 # 格式：VERSION=<语义版本号> APK=<下载地址> NOTE=<更新说明（可空）>
 # MODEL_URL=<模型包下载页；缺模型时 App 弹窗「去下载」打开它。换网盘只改这一行，不必重打包>
 # MODEL_CODE=<网盘提取码（可空）；有值时弹窗会显示并复制到剪贴板>
-VERSION=1.1.9
-APK=https://github.com/T2887/NihonSubs/releases/download/v1.1.9/NihonSubs-v1.1.9.apk
+VERSION=1.2.4
+APK=https://github.com/T2887/NihonSubs/releases/download/v1.2.4/NihonSubs-v1.2.4.apk
 MODEL_URL=https://pan.quark.cn/s/42530f352af0
 MODEL_CODE=GHXq
-NOTE=v1.1.9：翻译模型挂上了 ASMR 专用 LoRA（已内置，装完即生效，不用额外下载）。实测同样 200 句，译文准确度提升约 3 个点，口语、拟声词、称呼更自然；代价是每句慢 15% 左右。安装包因此从 58MB 变成 132MB。同时加了复读保护：个别句子以前会无限重复，现在会自动截断。备用百度网盘 https://pan.baidu.com/s/1UrvC4AaxsV-BBJWOrTNUdg?pwd=c82t 提取码 c82t。
+NOTE=v1.2.4：修掉「每句 41 秒」的卡顿。上一版挂 LoRA 后模型不爱收尾，一句要白跑到上限，现在在第一行结束就停，同样一句从 41 秒回到约 1.5 秒（30 秒样本整次 14 秒）。同一版本还带来：拟声词/专名译前归一（腰パンパン→腰啪啪 这类）、翻译服务被别的进程占端口时不再空等 120 秒、日志自动只留最近 300 行并可导出、任务结束自动清理临时文件。安装包 206MB（内置 LoRA）。备用百度网盘 https://pan.baidu.com/s/1UrvC4AaxsV-BBJWOrTNUdg?pwd=c82t 提取码 c82t。

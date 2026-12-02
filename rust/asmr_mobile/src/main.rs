@@ -861,37 +861,36 @@ fn ono_fix(text: &str) -> (String, bool) {
     (out, hit)
 }
 
-/// 对 127.0.0.1:port 发一次 /v1/chat/completions，返回 content。
-fn translate(port: u16, text: &str, temp: f64) -> Result<String, String> {
+/// 手拼 gemma-4 的对话模板。
+///
+/// ★ 必须走 /completion，不能走 /v1/chat/completions：PC 端 v1.5 实测
+///   （light_translate.py:878-887），gemma gguf 走 chat 接口会落进 thinking
+///   通道，content 恒空、一路跑到 max_tokens 才停。
+fn gemma_prompt(system: &str, body: &str) -> String {
+    format!("<|turn>system\n{system}<turn|>\n<|turn>user\n{body}<turn|>\n<|turn>model\n")
+}
+
+/// 向 llama-server 的 /completion 发一次原始补全，返回未清洗的 content。
+fn complete(port: u16, prompt: &str, temp: f64, n_predict: u32) -> Result<String, String> {
     let body = json!({
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": text}
-        ],
+        "prompt": prompt,
         "temperature": temp,
-        // PC 版 v1.28.5 的教训：128 会把长句硬截断，且截断后译文不为空、最难发现。
-        "max_tokens": 320,
-        // LoRA 的回合结束符是 hy 模板私有 token，采样器有时不认，会漏出 <|hy_ 或全角变体。
-        // 没挂 LoRA 时这两个串不会出现，属于纯兜底。
-        //
-        // 2026-12-03 补 <|br>：挂上 v12a LoRA 后模型不出 EOS，而是把整套 hy 模板的
-        // 行分隔符 <|br> 当正文吐出来，一句一行地一直写到 max_tokens 才停。
-        // 实测（K30U，同一句 主人、いない間、寂しかったよ）：
-        //   无 LoRA → 9 token / finish_reason=stop / 2s；
-        //   有 LoRA（不论 DRY 开不开、SYSTEM 长短）→ 320 token / length / 37~74s。
-        // 字幕本来就只能是一行，在第一行结束处切断正是想要的结果。
-        "stop": ["<|br>", "＜|br＞", "<|hy_", "＜｜"],
-        "stream": false
+        "n_predict": n_predict,
+        // gemma 的回合结束符；漏了会一路编到 n_predict（PC 端踩过）
+        "stop": ["<turn|>", "<|turn>"],
+        "stream": false,
+        "cache_prompt": true
     })
     .to_string();
 
     let mut sock = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("连不上 llama-server(127.0.0.1:{port}): {e}"))?;
+    // 8 句批量实测 21 秒；180 秒兜住慢盘/降频带来的抖动
     sock.set_read_timeout(Some(Duration::from_secs(180))).ok();
     sock.set_nodelay(true).ok();
 
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\n\
+        "POST /completion HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
@@ -906,7 +905,6 @@ fn translate(port: u16, text: &str, temp: f64) -> Result<String, String> {
     let mut raw = Vec::new();
     sock.read_to_end(&mut raw)
         .map_err(|e| format!("读取失败: {e}"))?;
-
     let pos = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -918,34 +916,32 @@ fn translate(port: u16, text: &str, temp: f64) -> Result<String, String> {
             String::from_utf8_lossy(&payload[..payload.len().min(120)])
         )
     })?;
-    let content = v["choices"][0]["message"]["content"]
+    v["content"]
         .as_str()
-        .ok_or_else(|| "响应里没有 choices[0].message.content".to_string())?;
-    // SRT 一条字幕里不能有换行，多行会被播放器当成两条
-    let mut out = content.trim().replace('\n', " ").replace('\r', "");
-    // 控制符兜底：stop 只能拦住 "%s"，全角变体 "＜｜" 有时能绕过采样器。
-    // 日译中字幕里 "<" / "＜" 之后绝不会是正文，从第一个出现处整段切掉。
-    if let Some(p) = out.find(['<', '＜']) {
-        out.truncate(p);
-        out = out.trim_end().to_string();
-    }
-    // 整条就是一句结尾套话 —— 直接判死，交给上层丢掉这条字幕。
-    //
-    //   为什么不在这里返回空串交给调用方判断：调用方 currently 把空串
-    //   当正常结果写进 SRT（会变成一条空白字幕），所以用一个明显的标记，
-    //   由 translate() 的调用处识别后 continue。
-    if is_tail_halluc(&out) {
-        return Err("__TAIL_HALLUC__".to_string());
-    }
-    out = trim_runaway(&out);
-    // 符号保留：日文原文有几个省略号、有没有爱心，译文缺的就补到句尾。
-    //
-    //   ASMR 语料实测（145,423 条）：76.8% 的参考译文含「…」，句尾最高频的
-    //   字符是「♡」（13,310 次），比「吧」（12,408）还多。但 1.8B 模型学不会
-    //   这些符号——120 条评测里参考有 ♡ 的占 14%、模型输出 0~1%。所以在
-    //   prompt 里要求没用，只能按原文计数补。规则见 keep_marks。
-    out = keep_marks(text, &out);
-    Ok(out)
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            format!(
+                "响应里没有 content: {:?}",
+                String::from_utf8_lossy(payload).chars().take(160).collect::<String>()
+            )
+        })
+}
+
+/// 译文清洗 / 质量闸的失败分类。
+enum ZhErr {
+    /// 整条是结尾套话幻觉，调用方要丢掉这条字幕（见 is_tail_halluc）
+    Tail,
+    /// 空 / 残留假名 / 异常过长 —— 可以重试
+    Bad(String),
+}
+
+fn has_kana(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c,
+            '\u{3040}'..='\u{309F}'   // 平假名
+            | '\u{30A0}'..='\u{30FF}' // 片假名
+            | '\u{31F0}'..='\u{31FF}')
+    })
 }
 
 /// 按日文原文补译文缺失的符号（PC 版 light_translate.py 的 `_keep_marks` 同义）。
@@ -978,18 +974,150 @@ fn keep_marks(jp: &str, zh: &str) -> String {
     out
 }
 
-/// 一句翻译的重试封装。照 PC 版 v1.28.5 的教训：
-/// 只请求一次的话，超时或空串会一路抛到上层，用户看到的就是「有些话根本没翻译」。
-/// 后两次把 temperature 抬到 0.3 —— 第一次失败常常是模型卡在重复/空输出，
-/// 升温能跳出来。
+/// 把模型吐出的原文清洗成能进 SRT 的一条中文。
+///
+/// 换 E2B 后这一步比原来重要：gemma 是通用模型（不是 LoRA 微调过的字幕模型），
+/// 更容易出现「原样抄日文」「把批量的下一句也串进来」「写成长篇」这三种退化。
+fn finish_zh(jp: &str, raw: &str) -> Result<String, ZhErr> {
+    // SRT 一条字幕不能带换行，多行会被播放器当成两条
+    let mut out = raw.trim().replace('\n', " ").replace('\r', "");
+    // 模板 token 的漏网全角变体：日译中字幕里「<」之后绝不会是正文，整段切掉
+    if let Some(p) = out.find(['<', '＜']) {
+        out.truncate(p);
+        out = out.trim_end().to_string();
+    }
+    if out.is_empty() {
+        return Err(ZhErr::Bad("模型返回空".to_string()));
+    }
+    if is_tail_halluc(&out) {
+        return Err(ZhErr::Tail);
+    }
+    out = trim_runaway(&out);
+    if has_kana(&out) {
+        return Err(ZhErr::Bad("译文残留假名（模型原样抄了日文）".to_string()));
+    }
+    // 日译中的正常长度是原文的 0.5~0.9 倍；超过 2.2 倍基本是复读或串行
+    let jl = jp.chars().count() as f64;
+    let zl = out.chars().count() as f64;
+    if zl > jl * 2.2 + 10.0 {
+        return Err(ZhErr::Bad(format!("译文异常过长（{zl} 字 / 原文 {jl} 字）")));
+    }
+    Ok(keep_marks(jp, &out))
+}
+
+/// 单句翻译（gemma 模板 + /completion）。
+fn translate_one(port: u16, jp: &str, temp: f64) -> Result<String, String> {
+    let raw = complete(port, &gemma_prompt(SYSTEM, jp), temp, 320)?;
+    match finish_zh(jp, &raw) {
+        Ok(z) => Ok(z),
+        Err(ZhErr::Tail) => Err(ERR_TAIL.to_string()),
+        Err(ZhErr::Bad(e)) => Err(e),
+    }
+}
+
+/// 从「[序号] 译文」的批量输出里按序号取值。
+fn parse_indexed(raw: &str, n: usize) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; n];
+    for line in raw.lines() {
+        if let Some((idx, rest)) = split_index(line) {
+            if idx >= 1 && idx <= n {
+                let t = rest.trim().to_string();
+                if !t.is_empty() && out[idx - 1].is_none() {
+                    out[idx - 1] = Some(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 解析行首序号：支持 "[3] xxx" "【3】xxx" "3. xxx" "3) xxx" "3、xxx" "3: xxx"。
+fn split_index(t: &str) -> Option<(usize, &str)> {
+    let t = t.trim_start();
+    let mut i = 0usize;
+    let close = match t.chars().next()? {
+        '[' => Some(']'),
+        '【' => Some('】'),
+        _ => None,
+    };
+    if close.is_some() {
+        i += t.chars().next()?.len_utf8();
+    }
+    let ds = i;
+    let b = t.as_bytes();
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == ds {
+        return None;
+    }
+    let num: usize = t[ds..i].parse().ok()?;
+    let c = t[i..].chars().next()?;
+    match close {
+        Some(cl) => {
+            if c != cl {
+                return None;
+            }
+            i += c.len_utf8();
+        }
+        None => {
+            if !matches!(c, '.' | ')' | '、' | ':' | '：' | '．' | ' ') {
+                return None;
+            }
+            i += c.len_utf8();
+        }
+    }
+    Some((num, &t[i..]))
+}
+
+/// 一次请求翻一批（默认 8 句），解析不齐或质量闸不过的句子返回 None，由调用方单句补。
+///
+/// ★ 为什么必须批量：E2B 的 system 提示有 230+ token，一句一请求时 prompt eval
+///   就要 10 秒（实测 43 ms/token），单句合计 7.5~11.3 秒/句；8 句并一次请求后
+///   只有 389 token，实测 2.65 秒/句。而 llama-server 这个版本 + gemma 组合
+///   **不支持部分 KV 复用**（日志 "cache_reuse is not supported by this context"），
+///   所以句子一变就得整段重算 prompt —— 只能靠批量把 prompt 摊薄。
+fn translate_batch(port: u16, jps: &[String], temp: f64) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; jps.len()];
+    if jps.is_empty() {
+        return out;
+    }
+    let mut body = format!(
+        "把下面 {} 句日语逐行翻译，每句一行，严格按「[序号] 译文」格式输出，不要合并、不要漏行：\n",
+        jps.len()
+    );
+    for (i, t) in jps.iter().enumerate() {
+        body.push_str(&format!("[{}] {}\n", i + 1, t));
+    }
+    let prompt = gemma_prompt(SYSTEM, body.trim_end());
+    // 实测 8 句输出 97 token；按每句 90 留余量，上限 1600（-c 4096 装得下）
+    let n_predict = (120 + 90 * jps.len() as u32).min(1600);
+    let raw = match complete(port, &prompt, temp, n_predict) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("  批量请求失败（{} 句，回退逐句）: {e}", jps.len());
+            return out;
+        }
+    };
+    let parsed = parse_indexed(&raw, jps.len());
+    for i in 0..jps.len() {
+        if let Some(z) = parsed[i].as_deref() {
+            if let Ok(zh) = finish_zh(&jps[i], z) {
+                out[i] = Some(zh);
+            }
+        }
+    }
+    out
+}
+
 /// 尾部套话的哨兵错误：translate_retry 见到它**不重试**，直接原样上抛。
 const ERR_TAIL: &str = "__TAIL_HALLUC__";
 
-fn translate_retry(port: u16, text: &str) -> Result<String, String> {
+fn translate_retry(port: u16, jp: &str) -> Result<String, String> {
     let mut last = String::from("未知错误");
     for attempt in 0..3u64 {
         let temp = if attempt == 0 { 0.1 } else { 0.3 };
-        match translate(port, text, temp) {
+        match translate_one(port, jp, temp) {
             Ok(t) if !t.trim().is_empty() => return Ok(t),
             Ok(_) => last = "模型返回空".to_string(),
             Err(e) => last = e,
@@ -1204,56 +1332,78 @@ fn main() {
         .ok()
         .and_then(|p| fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let total = segs.len();
-    for (n, s) in segs.iter().enumerate() {
-        let zh = if do_translate {
-            // 送模型前把拟声词/专名换成中文（见 ono_fix）
-            let (ja_fixed, ono_hit) = ono_fix(&s.text);
-            if ono_hit {
+    // ★ 批量翻译：一次请求翻 BATCH 句（2026-12-03 换 gemma-4-E2B 后新增）。
+    //   单句请求的 prompt eval 要 10 秒（43 ms/token，system 230+ token），
+    //   合计 7.5~11.3 秒/句，完全不可用；8 句摊薄后实测 2.65 秒/句。
+    //   批内解析不齐 / 质量闸不过的句子，退回 translate_retry 单句补。
+    const BATCH: usize = 8;
+    let mut n = 0usize;
+    while n < total {
+        let end = (n + BATCH).min(total);
+        // 送模型前把拟声词/专名换成中文（见 ono_fix）
+        let mut ja: Vec<String> = Vec::with_capacity(end - n);
+        for s in &segs[n..end] {
+            let (fixed, hit) = ono_fix(&s.text);
+            if hit {
                 ono_hits += 1;
             }
-            match translate_retry(port, &ja_fixed) {
-                Ok(t) => t,
-                // 结尾套话幻觉：这条不写字幕。见 is_tail_halluc 的注释。
-                Err(e) if e == ERR_TAIL => {
-                    dropped_tail += 1;
-                    eprintln!("  [{}] 结尾套话幻觉，丢弃这条: {}", n + 1, s.text);
-                    continue;
+            ja.push(fixed);
+        }
+        let mut got: Vec<Option<String>> = vec![None; end - n];
+        if do_translate {
+            got = translate_batch(port, &ja, 0.1);
+        }
+        for k in 0..(end - n) {
+            let i = n + k;
+            let s = &segs[i];
+            let zh = if !do_translate {
+                s.text.clone()
+            } else if let Some(z) = got[k].clone() {
+                z
+            } else {
+                match translate_retry(port, &ja[k]) {
+                    Ok(t) => t,
+                    // 结尾套话幻觉：这条不写字幕。见 is_tail_halluc 的注释。
+                    Err(e) if e == ERR_TAIL => {
+                        dropped_tail += 1;
+                        eprintln!("  [{}] 结尾套话幻觉，丢弃这条: {}", i + 1, s.text);
+                        continue;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("  [{}] 翻译失败（已重试 3 次）: {e}", i + 1);
+                        // 留原文但加标记：以前静默塞日文，用户根本不知道哪几条没翻译
+                        format!("[未译] {}", s.text)
+                    }
                 }
-                Err(e) => {
-                    failed += 1;
-                    eprintln!("  [{}] 翻译失败（已重试 3 次）: {e}", n + 1);
-                    // 留原文但加标记：以前静默塞日文，用户根本不知道哪几条没翻译
-                    format!("[未译] {}", s.text)
-                }
+            };
+            if i < 200 || i % 20 == 0 {
+                eprintln!("[{:>7.2}s -> {:>7.2}s] {}", s.start, s.end, zh);
             }
-        } else {
-            s.text.clone()
-        };
-        if n < 200 || n % 20 == 0 {
-            eprintln!("[{:>7.2}s -> {:>7.2}s] {}", s.start, s.end, zh);
+            if let Some(p) = &prog_path {
+                let _ = fs::write(p, format!("{} {}\n", i + 1, total));
+            }
+            if let Some(f) = prev_file.as_mut() {
+                let _ = writeln!(
+                    f,
+                    "{:.2}\t{:.2}\t{}\t{}",
+                    s.start,
+                    s.end,
+                    s.text.replace('\t', " "),
+                    zh.replace('\t', " ")
+                );
+            }
+            srt.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                fmt_ts(s.start),
+                fmt_ts(s.end),
+                zh
+            ));
+            // LRC 逐行同步歌词（给音乐播放器）：[mm:ss.xx]中文
+            lrc.push_str(&format!("[{}]{}\n", fmt_lrc_ts(s.start), zh));
         }
-        if let Some(p) = &prog_path {
-            let _ = fs::write(p, format!("{} {}\n", n + 1, total));
-        }
-        if let Some(f) = prev_file.as_mut() {
-            let _ = writeln!(
-                f,
-                "{:.2}\t{:.2}\t{}\t{}",
-                s.start,
-                s.end,
-                s.text.replace('\t', " "),
-                zh.replace('\t', " ")
-            );
-        }
-        srt.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            n + 1,
-            fmt_ts(s.start),
-            fmt_ts(s.end),
-            zh
-        ));
-        // LRC 逐行同步歌词（给音乐播放器）：[mm:ss.xx]中文
-        lrc.push_str(&format!("[{}]{}\n", fmt_lrc_ts(s.start), zh));
+        n = end;
     }
 
     if let Err(e) = fs::write(&output, srt) {

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 手机端一键字幕：媒体文件 -> 16k wav -> 切段 + SenseVoice -> Hy-MT2 翻译 -> SRT+LRC
+# 手机端一键字幕：媒体文件 -> 16k wav -> 切段 + SenseVoice -> gemma-4-E2B 翻译 -> SRT+LRC
 #
 # 用法（在手机上）：
 #     sh run.sh <输入文件> [输出.srt]（产物：<同名>.chs.srt 与 <同名>.chs.lrc，
@@ -8,7 +8,7 @@
 # 依赖（可执行文件在 nativeLibraryDir 里，改名成 libXXX.so 才能 exec）：
 #     libffmpeg.so  libsherpaoffline.so  libasmrmobile.so  libllamaserver.so
 #     + libonnxruntime.so / libsherpa-onnx-c-api.so / libsherpa-onnx-cxx-api.so
-#     + 模型 model.int8.onnx / hy.gguf，数据文件 tokens.txt
+#     + 模型 model.int8.onnx / gemma.gguf，数据文件 tokens.txt
 #
 # 为什么按 20 秒切段再识别（重要，别再改回整段 VAD）：
 #   ASMR 音声里有大量喘息、耳语、环境音，Silero VAD 把它们全判成语音，
@@ -107,6 +107,13 @@ CPU_MASK=${BIG%% *}
 THREADS=2
 case "$THREADS" in ''|*[!0-9]*|0) THREADS=2 ;; esac
 [ "$THREADS" -gt 2 ] && THREADS=2
+# 翻译进程单独给 4 线程（2026-12-03 换 E2B 后定）：E2B 的 prompt 有 230+ token，
+# 批量翻 8 句时 prompt eval 占大头。实测同机同句 -t 4 是 27.33 ms/token，
+# -t 2 约 43 ms/token（E2B 那次 6 句测试）；llama-server 不是每线程一份 KV，
+# 4 线程不会像 zipformer 那样把内存顶穿。识别仍用上面的 2 线程，别混用。
+LLAMA_THREADS=4
+case "$LLAMA_THREADS" in ''|*[!0-9]*|0) LLAMA_THREADS=4 ;; esac
+[ "$LLAMA_THREADS" -gt 4 ] && LLAMA_THREADS=4
 if [ "$CPU_MASK" = "0" ]; then
     TASKSET=""
 else
@@ -187,7 +194,7 @@ cleanup() {
 # 只有 kill -9 才拦不住 —— 那种情况由 App 下次启动时的 cleanWorkFiles() 兜底。
 trap 'cleanup' EXIT INT TERM HUP
 
-# 找模型目录：hy.gguf（翻译模型）必需；识别车道可选 zipformer 和 SenseVoice 两套。
+# 找模型目录：gemma.gguf（翻译模型，gemma-4-E2B ASMR 微调版）必需；识别车道可选 zipformer 和 SenseVoice 两套。
 #   · <dir>/zipformer-ja/{...}  = zipformer 主车道
 #   · <dir>/model.int8.onnx    = SenseVoice 补车道
 # 识别策略（zipformer 主、SV 补漏）：
@@ -209,7 +216,7 @@ for d in $ASMR_MODEL "$W/models" "$W" \
          /sdcard/Android/data/com.nihonsubs/files/models \
          /storage/emulated/0/Android/data/com.nihonsubs/files/models \
          /storage/emulated/0/Download/asmr-models; do
-    [ -f "$d/hy.gguf" ] || continue
+    [ -f "$d/gemma.gguf" ] || continue
     [ -n "$MODEL_DIR" ] || MODEL_DIR="$d"
     if [ -f "$d/zipformer-ja/encoder.int8.onnx" ] && [ -f "$d/zipformer-ja/decoder.onnx" ] && \
        [ -f "$d/zipformer-ja/joiner.onnx" ] && [ -f "$d/zipformer-ja/tokens.txt" ] && [ "$ZIP_READY" -eq 0 ]; then
@@ -224,7 +231,7 @@ for d in $ASMR_MODEL "$W/models" "$W" \
     fi
 done
 if [ -z "$MODEL_DIR" ]; then
-    echo "[错误] 找不到模型（必须有 hy.gguf）"
+    echo "[错误] 找不到模型（必须有 gemma.gguf）"
     echo "[错误] 请用 App 里的「导入模型」按钮选 asmr-models.zip"
     exit 1
 fi
@@ -346,9 +353,16 @@ server_alive() {
     #   于是 `!= 200` 恒成立 —— 服务早就 listening（日志里有），run.sh 却等满
     #   120 秒报「翻译服务没就绪」，整段翻译作废。
     #   日志里有 "listening on" 就说明模型已加载完、端口已 bind，判据比 curl 硬。
-    if port_listening; then
-        return 0
-    fi
+    #
+    # ★ 2026-12-03 修「假就绪」（换 E2B 后第一次真机跑全 [未译] 的根因）：
+    #   llama.cpp 的 HTTP socket 在 init_listener 阶段就 bind+listen 了，
+    #   要等模型加载完才打印 "listening on"、才开始应答 /health。
+    #   旧代码第一句是 `if port_listening; then return 0` —— 于是起服务才 1 秒
+    #   就报「服务就绪（等了 1s）」，而 3.4 GB 的 E2B 还要再读 8 秒；
+    #   [4/4] 立刻发请求，全部连接被拒 / 无应答 → 4/4 条写成 [未译]，
+    #   整段只花 5 秒，llama.log 里一条请求记录都没有。
+    #   ⇒ 就绪判据只认「日志里 listening on」或「/health 200」，
+    #     **绝不能**只凭端口在 LISTEN。
     if grep -q "listening on http" "$LLAMA_DIR/llama.log" 2>/dev/null; then
         return 0
     fi
@@ -367,31 +381,43 @@ start_llama() {
         return 0
     fi
     rm -f "$LLAMA_DIR/llama.log"
-    # ASMR 风格 LoRA：直接打进 APK，装完就有，用户不用额外下载。
-    # 实测（K30U，200 句 A/B）：质量高 3.25 个点，单句慢 14~17%（1.2s → 1.4s），
-    # 远低于 PC 端的 2.4 倍 —— 因为层权重走的是 CPU 回退路径，本来就没占什么便宜。
-    #
-    # 2026-11-26：模型换成 v12a（14.5 万条语料重训）。PC 端 120 条固定评测集上
-    #   相似度 0.4846→0.5364、字符 F1 0.3242→0.3577。旧包一直是 v5 之前的版本。
-    LORA="$W/hy-mt2-asmr-lora.gguf"
-    LORA_ARGS=""
-    if [ -f "$LORA" ]; then
-        LORA_ARGS="--lora $LORA"
+    # 内存闸（2026-12-03 换 E2B 后新增）：3.4 GB 权重峰值 RSS 3.55 GB，
+    # 可用内存不够时 mmap 缺页会把整机拖死（kswapd0 100%、ANR），比慢一点严重得多。
+    # 识别进程刚退出时内核回收有延迟，所以先等最多 90 秒，不立刻判死。
+    avail_kb() { awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null; }
+    need_kb=2900000
+    j=0
+    while [ $j -lt 90 ]; do
+        av=$(avail_kb)
+        [ -n "$av" ] && [ "$av" -ge "$need_kb" ] && break
+        [ $((j % 15)) -eq 0 ] && echo "      -> 等内存回收到 2.8 GB（当前 $(( ${av:-0} / 1024 )) MB）"
+        sleep 1
+        j=$((j + 1))
+    done
+    av=$(avail_kb)
+    if [ -n "$av" ] && [ "$av" -lt "$need_kb" ]; then
+        echo "      -> [警告] 可用内存只有 $(( av / 1024 )) MB（建议 2.8 GB 以上），继续但可能会卡"
     fi
-    # DRY 采样（PC 端实测有效，替代无效的 repeat-penalty）。
-    #   PC 6 条退化用例：repeat-penalty 1.1 对「やめて×12」反而从 36 字涨到 214 字；
-    #   DRY 0.8 压到 16 字，且正常句输出逐字不变（120 条评测 f1 完全相同）。
-    #   --dry-allowed-length 2 是为了不误压「嘿嘿」「嗯嗯」这类真实重复。
-    DRY_ARGS="--dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 64"
-    nohup $NICE $TASKSET "$BIN_LLAMA" --model "$MODEL_DIR/hy.gguf" \
-        --host 127.0.0.1 --port $PORT -c 4096 -np 1 $LORA_ARGS $DRY_ARGS \
-        --no-webui --metrics -t $THREADS \
+    # 2026-12-03 换模型：Hy-MT2(1.1 GB) + v12a LoRA → gemma-4-E2B ASMR 微调版（3.4 GB，LoRA 已合并进权重）。
+    #   为什么换：
+    #     · 质量 —— PC 端同一批句子上 E2B 对我方旧模型 75 胜 / 93 平 / 31 负；
+    #     · 维护 —— 只留一条翻译代码路径，只发一个模型文件（用户少下 1.1 GB）。
+    #   代价：权重 3.4 GB + 4 KB 上下文 KV，常驻 RSS 实测 3.55 GB（K30U），
+    #   所以「识别跑完再起翻译」这条比之前更关键（见下面 ★ 注释）。
+    #
+    # 不挂 --lora：该 gguf 的 LoRA 已合并，再挂会重复加权。
+    # 不带 DRY：DRY 参数是给 Hy-MT2 那套退化模式调的，E2B 上没测过，先不带（宁缺勿错）。
+    # -c 4096：Rust 侧一次批量翻 8 句，实测 prompt 389 token + 输出 97 token，余量够。
+    nohup $NICE $TASKSET "$BIN_LLAMA" --model "$MODEL_DIR/gemma.gguf" \
+        --host 127.0.0.1 --port $PORT -c 4096 -np 1 \
+        --no-webui --metrics -t $LLAMA_THREADS \
         > "$LLAMA_DIR/llama.log" 2>&1 < /dev/null &
     # 就绪判据：端口能应答 /health。
     # 不用「grep 日志里的 listening on」—— 那要留日志且不能压 verbosity；
     # /health 在模型加载完之前根本不会监听，判据更硬。
     i=0
-    while [ $i -lt 120 ]; do
+    # 180 秒：3.4 GB 模型从闪存冷读 + 首次 mmap 缺页比 1.1 GB 慢得多
+    while [ $i -lt 180 ]; do
         if server_alive; then break; fi
         sleep 1
         i=$((i + 1))
@@ -399,7 +425,7 @@ start_llama() {
     if ! server_alive; then
         # 不能硬往下跑：识别照样出结果，但 [4/4] 每一句翻译都会连不上服务，
         # Rust 侧失败会回退成「原文写进 SRT」，用户拿到的是一堆没翻译的日文字幕。
-        echo "[错误] 翻译服务 120 秒内没就绪，中止（日志尾部）："
+        echo "[错误] 翻译服务 180 秒内没就绪，中止（日志尾部）："
         tail -5 "$LLAMA_DIR/llama.log" 2>/dev/null
         cleanup
         exit 1
@@ -408,7 +434,7 @@ start_llama() {
 }
 
 # ★ 翻译服务推迟到「识别全部做完」之后再起（2026-11-11 实测，别改回识别前起）：
-#   llama-server 常驻 RSS ≈ 2.0~2.2 GB（1.1 GB 模型 + 4096 上下文 KV），
+#   llama-server 常驻 RSS ≈ 3.55 GB（3.4 GB 模型 + 4096 上下文 KV，E2B 实测峰值），
 #   而识别阶段 libsherpaoffline.so 自己的峰值就有 0.5~1.4 GB。
 #   两者叠加就把 7.6 GB 顶穿（实测 MemAvailable 归 0、swap 用尽、kswapd0 96%、整机 ANR）。
 #   识别阶段让翻译服务完全不在内存里，是这次最重要的加固。
@@ -431,8 +457,21 @@ if [ "$LANG_JA" = "1" ]; then
 fi
 LP=$(llama_pid)
 if [ -z "$LP" ] && port_listening; then
-    # pidof 看不到的残留服务（比如手工 root 跑过的那次），端口占着就复用它
-    echo "[3/4] 端口 $PORT 已有翻译服务（进程不可见），直接复用"
+    # pidof 看不到的残留服务（比如手工 root 跑过的那次），端口占着就复用它。
+    # 但端口占着 ≠ 服务能应答（见 server_alive 的「假就绪」注释），先等它就绪。
+    echo "[3/4] 端口 $PORT 已有翻译服务（进程不可见），等它就绪..."
+    k=0
+    while [ $k -lt 120 ]; do
+        server_alive && break
+        sleep 1
+        k=$((k + 1))
+    done
+    if ! server_alive; then
+        echo "[错误] 端口 $PORT 被占用，但 120 秒内没有就绪（可能是别的程序或卡死的旧服务）"
+        cleanup
+        exit 1
+    fi
+    echo "      -> 已就绪（等了 ${k}s）"
 elif [ -n "$LP" ] && server_alive; then
     if has_metrics; then
         echo "[3/4] 翻译服务已在运行（复用，省一次模型加载）"
@@ -455,7 +494,7 @@ elif [ -n "$LP" ] && server_alive; then
         echo "[3/4] 翻译服务已在运行（无 curl，无法确认 metrics）"
     fi
 else
-    echo "[3/4] 启动翻译服务（Hy-MT2-1.8B，约 2 GB 内存）..."
+    echo "[3/4] 启动翻译服务（gemma-4-E2B，约 3.6 GB 内存）..."
     start_llama
 fi
 

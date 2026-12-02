@@ -1178,14 +1178,15 @@ public class MainActivity extends Activity {
                 "【第一次用】\n"
                 + "模型由 App 自己保管，导入一次即可。\n"
                 + "推荐直接选模型包 asmr-models.zip\n"
-                + "（约 1.5 GB，一次装齐，三种模式都能用）。\n"
+                + "（约 3.9 GB，一次装齐，三种模式都能用）。\n"
                 + "单独装也行，但要按想用的模式挑：\n"
                 + "　· 融合 / zipformer 模式：\n"
                 + "　　要 zipformer-ja/ 那 4 个文件\n"
                 + "　　（encoder.int8.onnx、decoder.onnx、\n"
                 + "　　　joiner.onnx、tokens.txt）\n"
                 + "　· SenseVoice 模式：要 model.int8.onnx\n"
-                + "　· 不管哪种模式，都要 hy.gguf（翻译用）\n"
+                + "　· 不管哪种模式，都要 gemma.gguf\n"
+                + "　　（翻译用，3.2 GB，最大的一个）\n"
                 + "点「导入模型」选 zip 最省事。\n"
                 + "（模型存在 App 私有目录，不用手动放、\n"
                 + "　也不会被清理软件删）\n"
@@ -1420,12 +1421,12 @@ public class MainActivity extends Activity {
         if (modelStateView == null || modelBtn == null) return;
         File md = modelDir();
         boolean onnx = new File(md, "model.int8.onnx").isFile();
-        boolean gguf = new File(md, "hy.gguf").isFile();
+        boolean gguf = new File(md, "gemma.gguf").isFile();
 
         if (onnx && gguf) {
             long onnxMb = new File(md, "model.int8.onnx").length() / (1024 * 1024);
             if (onnxMb > 500) {
-                // 常见事故：把 hy.gguf 选成了 model.int8.onnx
+                // 常见事故：把 gemma.gguf 选成了 model.int8.onnx
                 modelStateView.setText("识别模型异常（" + onnxMb + " MB，应为约 230 MB），请重新导入");
             } else {
                 modelStateView.setText("模型已导入");
@@ -1441,7 +1442,7 @@ public class MainActivity extends Activity {
             } else if (!onnx) {
                 modelStateView.setText("缺语音识别模型 model.int8.onnx");
             } else {
-                modelStateView.setText("缺翻译模型 hy.gguf");
+                modelStateView.setText("缺翻译模型 gemma.gguf");
             }
             modelStateView.setTextColor(WARN);
             modelBtn.setText("导入模型");
@@ -1962,7 +1963,7 @@ public class MainActivity extends Activity {
         final File dst = modelDir();
         final File old = legacyModelDir();
         if (old == null || !old.isDirectory()) return;
-        final String[] names = {"hy.gguf", "model.int8.onnx",
+        final String[] names = {"gemma.gguf", "model.int8.onnx",
                 "zipformer-ja/encoder.int8.onnx", "zipformer-ja/decoder.onnx",
                 "zipformer-ja/joiner.onnx", "zipformer-ja/tokens.txt"};
         java.util.List<String> todo = new java.util.ArrayList<>();
@@ -2007,7 +2008,7 @@ public class MainActivity extends Activity {
     private void extractAssets() throws Exception {
         File bin = binDir();
         // 可执行文件都在 nativeLibraryDir（lib/arm64-v8a），这里只解压数据文件
-        String[] names = {"run.sh", "silero_vad.onnx", "tokens.txt", "hy-mt2-asmr-lora.gguf"};
+        String[] names = {"run.sh", "silero_vad.onnx", "tokens.txt"};
         for (String n : names) {
             File out = new File(bin, n);
             try (InputStream in = getAssets().open(n);
@@ -2023,14 +2024,13 @@ public class MainActivity extends Activity {
     }
 
     /** assets 里的 run.sh 有改动时 +1，老设备靠这个戳记重新解压。 */
-    private static final String ASSETS_VER = "v21";
+    private static final String ASSETS_VER = "v22";
 
     private boolean binReady() {
         return new File(binDir(), ".assets_" + ASSETS_VER).isFile()
                 && new File(binDir(), "run.sh").isFile()
                 && new File(binDir(), "silero_vad.onnx").isFile()
-                && new File(binDir(), "tokens.txt").isFile()
-                && new File(binDir(), "hy-mt2-asmr-lora.gguf").isFile();
+                && new File(binDir(), "tokens.txt").isFile();
     }
 
     // ── 执行 ─────────────────────────────────────────────
@@ -2045,11 +2045,11 @@ public class MainActivity extends Activity {
             return;
         }
         File md = modelDir();
-        boolean hasModel = new File(md, "model.int8.onnx").isFile() && new File(md, "hy.gguf").isFile();
+        boolean hasModel = new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile();
         if (!hasModel) {
-            appendLog("[缺少模型] 首次使用需要模型（共约 1.35 GB）。");
+            appendLog("[缺少模型] 首次使用需要模型（共约 3.5 GB）。");
             appendLog("[缺少模型] 推荐：选下载好的 asmr-models.zip，程序会自动解压；");
-            appendLog("            也可以依次单独选 model.int8.onnx（约 230 MB）和 hy.gguf（约 1.1 GB）。");
+            appendLog("            也可以依次单独选 model.int8.onnx（约 230 MB）和 gemma.gguf（约 3.2 GB）。");
             appendLog("[缺少模型] 目标目录：" + md.getAbsolutePath());
             setStage("当前阶段　等待模型");
             promptModelDownload();
@@ -2108,7 +2108,7 @@ public class MainActivity extends Activity {
     // ── 模型导入（SAF 文件选择器）────────────────────────
     private void startModelImport() {
         dismissModelDialog();
-        appendLog("[模型] 请选择 asmr-models.zip（推荐，一次装齐）；也可单独选 model.int8.onnx 或 hy.gguf");
+        appendLog("[模型] 请选择 asmr-models.zip（推荐，一次装齐）；也可单独选 model.int8.onnx 或 gemma.gguf");
         pickModelFile();
     }
 
@@ -2135,7 +2135,7 @@ public class MainActivity extends Activity {
         return uri.getLastPathSegment();
     }
 
-    /** 解压 asmr-models.zip：取 model.int8.onnx、hy.gguf 与 zipformer-ja/ 的 4 个文件（短名）。 */
+    /** 解压 asmr-models.zip：取 model.int8.onnx、gemma.gguf 与 zipformer-ja/ 的 4 个文件（短名）。 */
     private void unzipModels(final Uri uri) {
         final File md = modelDir();
         appendLog("[模型] 正在解压模型包 …");
@@ -2150,7 +2150,7 @@ public class MainActivity extends Activity {
                 if (e.isDirectory()) continue;
                 String name = e.getName().replace('\\', '/');
                 String base = new File(name).getName();
-                boolean core = "model.int8.onnx".equals(base) || "hy.gguf".equals(base);
+                boolean core = "model.int8.onnx".equals(base) || "gemma.gguf".equals(base);
                 boolean zipf = "zipformer-ja/encoder.int8.onnx".equals(name)
                         || "zipformer-ja/decoder.onnx".equals(name)
                         || "zipformer-ja/joiner.onnx".equals(name)
@@ -2191,12 +2191,12 @@ public class MainActivity extends Activity {
         final int n = got;
         ui.post(() -> {
             dismissModelDialog();   // 导完就把引导弹窗收掉，不让它挂在屏幕上
-            boolean ok = new File(md, "model.int8.onnx").isFile() && new File(md, "hy.gguf").isFile();
+            boolean ok = new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile();
             if (ok) {
                 appendLog("[模型] 模型包导入完成（" + n + " 个文件），点「开始处理」即可");
                 setStage("当前阶段　就绪");
             } else {
-                appendLog("[模型] 压缩包里没找到 model.int8.onnx / hy.gguf，请确认选的是 asmr-models.zip");
+                appendLog("[模型] 压缩包里没找到 model.int8.onnx / gemma.gguf，请确认选的是 asmr-models.zip");
                 setStage("当前阶段　等待模型");
             }
         });
@@ -2204,7 +2204,7 @@ public class MainActivity extends Activity {
 
     /**
      * 导入单个模型文件：按**用户实际选中的文件名**决定存到哪儿，不再依赖先选谁。
-     * 这样顺序随便（先 hy.gguf 也行），压缩包里的文件也能一个个单独导入。
+     * 这样顺序随便（先 gemma.gguf 也行），压缩包里的文件也能一个个单独导入。
      */
     private void copyModel(final Uri uri) {
         String display = displayName(uri);
@@ -2219,7 +2219,7 @@ public class MainActivity extends Activity {
         if (lower.endsWith("model.int8.onnx")) {
             target = "model.int8.onnx"; zipf = false;
         } else if (lower.endsWith(".gguf")) {
-            target = "hy.gguf"; zipf = false;
+            target = "gemma.gguf"; zipf = false;
         } else if (lower.endsWith(".onnx") && lower.contains("encoder")) {
             target = "encoder.int8.onnx"; zipf = true;
         } else if (lower.endsWith(".onnx") && lower.contains("decoder")) {
@@ -2230,7 +2230,7 @@ public class MainActivity extends Activity {
             target = "tokens.txt"; zipf = true;
         } else {
             appendLog("[模型] 不认识这个文件：" + display);
-            appendLog("[模型] 请选 asmr-models.zip，或 model.int8.onnx / hy.gguf");
+            appendLog("[模型] 请选 asmr-models.zip，或 model.int8.onnx / gemma.gguf");
             return;
         }
         final File dir = zipf ? new File(modelDir(), "zipformer-ja") : modelDir();
@@ -2266,24 +2266,24 @@ public class MainActivity extends Activity {
         }
         final long mb = total / (1024 * 1024);
         appendLog("[模型] 完成：" + shown + "，" + mb + " MB");
-        // 体积校验：防止把 hy.gguf 当成 model.int8.onnx 存进去（以前会静默写错）
+        // 体积校验：防止把 gemma.gguf 当成 model.int8.onnx 存进去（以前会静默写错）
         if ("model.int8.onnx".equals(target) && mb > 500) {
-            appendLog("[警告] model.int8.onnx 正常约 230 MB，这个文件 " + mb + " MB —— 是不是选成 hy.gguf 了？");
+            appendLog("[警告] model.int8.onnx 正常约 230 MB，这个文件 " + mb + " MB —— 是不是选成 gemma.gguf 了？");
         }
-        if ("hy.gguf".equals(target) && mb < 300) {
-            appendLog("[警告] hy.gguf 正常约 1080 MB，这个文件只有 " + mb + " MB，可能选错了");
+        if ("gemma.gguf".equals(target) && mb < 2000) {
+            appendLog("[警告] gemma.gguf 正常约 3257 MB，这个文件只有 " + mb + " MB，可能选错了");
         }
         ui.post(this::refreshModelRow);
         final File md2 = modelDir();
         ui.post(() -> {
             dismissModelDialog();
             boolean onnx = new File(md2, "model.int8.onnx").isFile();
-            boolean gguf = new File(md2, "hy.gguf").isFile();
+            boolean gguf = new File(md2, "gemma.gguf").isFile();
             if (onnx && gguf) {
                 appendLog("[模型] 两个模型都已就位，点「开始处理」即可");
                 setStage("当前阶段　就绪");
             } else {
-                appendLog("[模型] 还缺 " + (!onnx ? "model.int8.onnx" : "hy.gguf") + "，点「导入模型」继续选下一个");
+                appendLog("[模型] 还缺 " + (!onnx ? "model.int8.onnx" : "gemma.gguf") + "，点「导入模型」继续选下一个");
                 setStage("当前阶段　等待模型");
             }
         });
@@ -3326,7 +3326,7 @@ public class MainActivity extends Activity {
         dismissModelDialog();
         // 模型已在位：这个按钮改成「重新导入」入口，而不是只弹下载页
         File md0 = modelDir();
-        if (new File(md0, "model.int8.onnx").isFile() && new File(md0, "hy.gguf").isFile()) {
+        if (new File(md0, "model.int8.onnx").isFile() && new File(md0, "gemma.gguf").isFile()) {
             showModelReadyDialog();
             return;
         }
@@ -3381,7 +3381,7 @@ public class MainActivity extends Activity {
         b.setTitle("需要先下载模型");
         final String code = remoteModelCode;
         boolean hasCode = code != null && !code.isEmpty();
-        b.setMessage("首次使用需要模型包 asmr-models.zip（约 1.5 GB）。\n\n"
+        b.setMessage("首次使用需要模型包 asmr-models.zip（约 3.9 GB）。\n\n"
                 + "点「去下载」用浏览器打开下载页"
                 + (hasCode ? "，提取码：" + code + "（点下载会自动复制）" : "")
                 + "；下载好后回到 App 选这个 zip，会自动解压安装。");
@@ -3413,7 +3413,7 @@ public class MainActivity extends Activity {
     private void showModelReadyDialog() {
         android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
         b.setTitle("模型已导入");
-        b.setMessage("model.int8.onnx 与 hy.gguf 都已就位，可以直接开始处理。\n\n"
+        b.setMessage("model.int8.onnx 与 gemma.gguf 都已就位，可以直接开始处理。\n\n"
                 + "需要覆盖重装时点「重新导入」，选下载好的 asmr-models.zip（或单独选那两个文件）。");
         b.setPositiveButton("重新导入", (d, w) -> { d.dismiss(); startModelImport(); });
         if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {

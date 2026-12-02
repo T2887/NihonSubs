@@ -23,6 +23,20 @@ KillDir $Build
 New-Item -ItemType Directory -Force -Path `
     "$Build\res", "$Build\gen", "$Build\classes", "$Build\dex" | Out-Null
 
+# ── 0) 同步 Rust 产物 ──
+# cargo 的产物名是 asmr_mobile（Cargo.toml 是纯 bin，没有 [lib]），
+# 而 run.sh 把 jniLibs 里的 libasmrmobile.so 直接当可执行文件跑，所以必须改名复制一份。
+# 2026-12-03 就是因为漏了这一步，1.3.0 的 APK 里装的是上一版的 so。
+$RustBin = Join-Path $Proj 'rust\asmr_mobile\target\aarch64-linux-android\release\asmr_mobile'
+if (Test-Path $RustBin) {
+    $SoDst = Join-Path $Main 'jniLibs\arm64-v8a\libasmrmobile.so'
+    Copy-Item $RustBin $SoDst -Force
+    $soHash = (Get-FileHash $SoDst -Algorithm SHA256).Hash.Substring(0, 16)
+    Write-Host ("[0/7] 同步 Rust 产物 -> libasmrmobile.so（{0:N0} 字节, sha256 {1}...）" -f (Get-Item $SoDst).Length, $soHash)
+} else {
+    Write-Host '[0/7] 没有找到 Rust 产物，沿用现有的 libasmrmobile.so'
+}
+
 # ── 1) 编译资源 ──
 Write-Host '[1/7] aapt2 compile（资源）'
 & "$Bt\aapt2.exe" compile --dir (Join-Path $Main 'res') -o "$Build\res\"

@@ -861,36 +861,37 @@ fn ono_fix(text: &str) -> (String, bool) {
     (out, hit)
 }
 
-/// 手拼 gemma-4 的对话模板。
+/// 走 /v1/chat/completions 做单句翻译。
 ///
-/// ★ 必须走 /completion，不能走 /v1/chat/completions：PC 端 v1.5 实测
-///   （light_translate.py:878-887），gemma gguf 走 chat 接口会落进 thinking
-///   通道，content 恒空、一路跑到 max_tokens 才停。
-fn gemma_prompt(system: &str, body: &str) -> String {
-    format!("<|turn>system\n{system}<turn|>\n<|turn>user\n{body}<turn|>\n<|turn>model\n")
-}
-
-/// 向 llama-server 的 /completion 发一次原始补全，返回未清洗的 content。
-fn complete(port: u16, prompt: &str, temp: f64, n_predict: u32) -> Result<String, String> {
+/// ★ 为什么不用 /completion 手拼模板（2026-12-03 设备端 A/B 实测，同一台 K30U）：
+///   · chat 接口会把 SYSTEM 那段 229 token 的前缀缓存住，之后每句只算 17 token
+///     （prompt 0.58~0.89 s），稳态 1.36~1.79 秒/句；
+///   · 同样内容改用 /completion 手拼，每次全量重算（prompt 276 token / 7.3 s），
+///     慢 6 倍；而且 gemma 在裸补全下无视「[序号] 译文」格式，4 句只回 1 行。
+///   模板由 llama-server 用 gguf 内嵌的 jinja 套上。PC 端「gemma 必须手拼模板」
+///   的结论只对 PC 那套 HTTP 用法成立，安卓这边实测 chat 接口输出正常。
+fn chat_once(port: u16, jp: &str, temp: f64) -> Result<String, String> {
     let body = json!({
-        "prompt": prompt,
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": jp}
+        ],
         "temperature": temp,
-        "n_predict": n_predict,
-        // gemma 的回合结束符；漏了会一路编到 n_predict（PC 端踩过）
-        "stop": ["<turn|>", "<|turn>"],
-        "stream": false,
-        "cache_prompt": true
+        "max_tokens": 320,
+        // gemma 的回合结束符 + 旧 Hy-MT2 的标记一起放（多余的 stop 不会有害）
+        "stop": ["<turn|>", "<|turn>", "<|br>", "＜|br＞", "<|hy_", "＜｜"],
+        "stream": false
     })
     .to_string();
 
     let mut sock = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("连不上 llama-server(127.0.0.1:{port}): {e}"))?;
-    // 8 句批量实测 21 秒；180 秒兜住慢盘/降频带来的抖动
+    // 单句稳态 1.4~1.8 s；180 秒兜住冷启动第一句（3.4 GB 权重首次读盘）
     sock.set_read_timeout(Some(Duration::from_secs(180))).ok();
     sock.set_nodelay(true).ok();
 
     let req = format!(
-        "POST /completion HTTP/1.1\r\n\
+        "POST /v1/chat/completions HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
@@ -916,13 +917,16 @@ fn complete(port: u16, prompt: &str, temp: f64, n_predict: u32) -> Result<String
             String::from_utf8_lossy(&payload[..payload.len().min(120)])
         )
     })?;
-    v["content"]
+    v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| {
             format!(
-                "响应里没有 content: {:?}",
-                String::from_utf8_lossy(payload).chars().take(160).collect::<String>()
+                "响应里没有 choices[0].message.content: {:?}",
+                String::from_utf8_lossy(payload)
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
             )
         })
 }
@@ -1005,109 +1009,14 @@ fn finish_zh(jp: &str, raw: &str) -> Result<String, ZhErr> {
     Ok(keep_marks(jp, &out))
 }
 
-/// 单句翻译（gemma 模板 + /completion）。
+/// 单句翻译：chat 接口 + 质量闸。
 fn translate_one(port: u16, jp: &str, temp: f64) -> Result<String, String> {
-    let raw = complete(port, &gemma_prompt(SYSTEM, jp), temp, 320)?;
+    let raw = chat_once(port, jp, temp)?;
     match finish_zh(jp, &raw) {
         Ok(z) => Ok(z),
         Err(ZhErr::Tail) => Err(ERR_TAIL.to_string()),
         Err(ZhErr::Bad(e)) => Err(e),
     }
-}
-
-/// 从「[序号] 译文」的批量输出里按序号取值。
-fn parse_indexed(raw: &str, n: usize) -> Vec<Option<String>> {
-    let mut out: Vec<Option<String>> = vec![None; n];
-    for line in raw.lines() {
-        if let Some((idx, rest)) = split_index(line) {
-            if idx >= 1 && idx <= n {
-                let t = rest.trim().to_string();
-                if !t.is_empty() && out[idx - 1].is_none() {
-                    out[idx - 1] = Some(t);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// 解析行首序号：支持 "[3] xxx" "【3】xxx" "3. xxx" "3) xxx" "3、xxx" "3: xxx"。
-fn split_index(t: &str) -> Option<(usize, &str)> {
-    let t = t.trim_start();
-    let mut i = 0usize;
-    let close = match t.chars().next()? {
-        '[' => Some(']'),
-        '【' => Some('】'),
-        _ => None,
-    };
-    if close.is_some() {
-        i += t.chars().next()?.len_utf8();
-    }
-    let ds = i;
-    let b = t.as_bytes();
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == ds {
-        return None;
-    }
-    let num: usize = t[ds..i].parse().ok()?;
-    let c = t[i..].chars().next()?;
-    match close {
-        Some(cl) => {
-            if c != cl {
-                return None;
-            }
-            i += c.len_utf8();
-        }
-        None => {
-            if !matches!(c, '.' | ')' | '、' | ':' | '：' | '．' | ' ') {
-                return None;
-            }
-            i += c.len_utf8();
-        }
-    }
-    Some((num, &t[i..]))
-}
-
-/// 一次请求翻一批（默认 8 句），解析不齐或质量闸不过的句子返回 None，由调用方单句补。
-///
-/// ★ 为什么必须批量：E2B 的 system 提示有 230+ token，一句一请求时 prompt eval
-///   就要 10 秒（实测 43 ms/token），单句合计 7.5~11.3 秒/句；8 句并一次请求后
-///   只有 389 token，实测 2.65 秒/句。而 llama-server 这个版本 + gemma 组合
-///   **不支持部分 KV 复用**（日志 "cache_reuse is not supported by this context"），
-///   所以句子一变就得整段重算 prompt —— 只能靠批量把 prompt 摊薄。
-fn translate_batch(port: u16, jps: &[String], temp: f64) -> Vec<Option<String>> {
-    let mut out: Vec<Option<String>> = vec![None; jps.len()];
-    if jps.is_empty() {
-        return out;
-    }
-    let mut body = format!(
-        "把下面 {} 句日语逐行翻译，每句一行，严格按「[序号] 译文」格式输出，不要合并、不要漏行：\n",
-        jps.len()
-    );
-    for (i, t) in jps.iter().enumerate() {
-        body.push_str(&format!("[{}] {}\n", i + 1, t));
-    }
-    let prompt = gemma_prompt(SYSTEM, body.trim_end());
-    // 实测 8 句输出 97 token；按每句 90 留余量，上限 1600（-c 4096 装得下）
-    let n_predict = (120 + 90 * jps.len() as u32).min(1600);
-    let raw = match complete(port, &prompt, temp, n_predict) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("  批量请求失败（{} 句，回退逐句）: {e}", jps.len());
-            return out;
-        }
-    };
-    let parsed = parse_indexed(&raw, jps.len());
-    for i in 0..jps.len() {
-        if let Some(z) = parsed[i].as_deref() {
-            if let Ok(zh) = finish_zh(&jps[i], z) {
-                out[i] = Some(zh);
-            }
-        }
-    }
-    out
 }
 
 /// 尾部套话的哨兵错误：translate_retry 见到它**不重试**，直接原样上抛。
@@ -1332,78 +1241,57 @@ fn main() {
         .ok()
         .and_then(|p| fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let total = segs.len();
-    // ★ 批量翻译：一次请求翻 BATCH 句（2026-12-03 换 gemma-4-E2B 后新增）。
-    //   单句请求的 prompt eval 要 10 秒（43 ms/token，system 230+ token），
-    //   合计 7.5~11.3 秒/句，完全不可用；8 句摊薄后实测 2.65 秒/句。
-    //   批内解析不齐 / 质量闸不过的句子，退回 translate_retry 单句补。
-    const BATCH: usize = 8;
-    let mut n = 0usize;
-    while n < total {
-        let end = (n + BATCH).min(total);
+    for i in 0..total {
+        let s = &segs[i];
         // 送模型前把拟声词/专名换成中文（见 ono_fix）
-        let mut ja: Vec<String> = Vec::with_capacity(end - n);
-        for s in &segs[n..end] {
-            let (fixed, hit) = ono_fix(&s.text);
-            if hit {
-                ono_hits += 1;
-            }
-            ja.push(fixed);
+        let (ja, hit) = ono_fix(&s.text);
+        if hit {
+            ono_hits += 1;
         }
-        let mut got: Vec<Option<String>> = vec![None; end - n];
-        if do_translate {
-            got = translate_batch(port, &ja, 0.1);
-        }
-        for k in 0..(end - n) {
-            let i = n + k;
-            let s = &segs[i];
-            let zh = if !do_translate {
-                s.text.clone()
-            } else if let Some(z) = got[k].clone() {
-                z
-            } else {
-                match translate_retry(port, &ja[k]) {
-                    Ok(t) => t,
-                    // 结尾套话幻觉：这条不写字幕。见 is_tail_halluc 的注释。
-                    Err(e) if e == ERR_TAIL => {
-                        dropped_tail += 1;
-                        eprintln!("  [{}] 结尾套话幻觉，丢弃这条: {}", i + 1, s.text);
-                        continue;
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("  [{}] 翻译失败（已重试 3 次）: {e}", i + 1);
-                        // 留原文但加标记：以前静默塞日文，用户根本不知道哪几条没翻译
-                        format!("[未译] {}", s.text)
-                    }
+        let zh = if !do_translate {
+            s.text.clone()
+        } else {
+            match translate_retry(port, &ja) {
+                Ok(t) => t,
+                // 结尾套话幻觉：这条不写字幕。见 is_tail_halluc 的注释。
+                Err(e) if e == ERR_TAIL => {
+                    dropped_tail += 1;
+                    eprintln!("  [{}] 结尾套话幻觉，丢弃这条: {}", i + 1, s.text);
+                    continue;
                 }
-            };
-            if i < 200 || i % 20 == 0 {
-                eprintln!("[{:>7.2}s -> {:>7.2}s] {}", s.start, s.end, zh);
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("  [{}] 翻译失败（已重试 3 次）: {e}", i + 1);
+                    // 留原文但加标记：以前静默塞日文，用户根本不知道哪几条没翻译
+                    format!("[未译] {}", s.text)
+                }
             }
-            if let Some(p) = &prog_path {
-                let _ = fs::write(p, format!("{} {}\n", i + 1, total));
-            }
-            if let Some(f) = prev_file.as_mut() {
-                let _ = writeln!(
-                    f,
-                    "{:.2}\t{:.2}\t{}\t{}",
-                    s.start,
-                    s.end,
-                    s.text.replace('\t', " "),
-                    zh.replace('\t', " ")
-                );
-            }
-            srt.push_str(&format!(
-                "{}\n{} --> {}\n{}\n\n",
-                i + 1,
-                fmt_ts(s.start),
-                fmt_ts(s.end),
-                zh
-            ));
-            // LRC 逐行同步歌词（给音乐播放器）：[mm:ss.xx]中文
-            lrc.push_str(&format!("[{}]{}\n", fmt_lrc_ts(s.start), zh));
+        };
+        if i < 200 || i % 20 == 0 {
+            eprintln!("[{:>7.2}s -> {:>7.2}s] {}", s.start, s.end, zh);
         }
-        n = end;
+        if let Some(p) = &prog_path {
+            let _ = fs::write(p, format!("{} {}\n", i + 1, total));
+        }
+        if let Some(f) = prev_file.as_mut() {
+            let _ = writeln!(
+                f,
+                "{:.2}\t{:.2}\t{}\t{}",
+                s.start,
+                s.end,
+                s.text.replace('\t', " "),
+                zh.replace('\t', " ")
+            );
+        }
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            i + 1,
+            fmt_ts(s.start),
+            fmt_ts(s.end),
+            zh
+        ));
+        // LRC 逐行同步歌词（给音乐播放器）：[mm:ss.xx]中文
+        lrc.push_str(&format!("[{}]{}\n", fmt_lrc_ts(s.start), zh));
     }
 
     if let Err(e) = fs::write(&output, srt) {

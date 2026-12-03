@@ -90,7 +90,20 @@ public class MainActivity extends Activity {
             "https://raw.githubusercontent.com/T2887/NihonSubs/main/latest.txt";
     private static final String VERSION_URL_BACKUP =
             "https://gitee.com/aaa15/NihonSubs/raw/main/latest.txt";
-    private TextView updateRowView;   // 「检查更新」按钮（查到新版可变色提示）
+    /** 「检查更新」按钮（查到新版可变色提示） */
+    private TextView updateRowView;
+
+    /**
+     * 调试源：SharedPreferences("update").getString("src", "") 非空时**优先**拿它当 latest.txt 地址。
+     *
+     * 用途只有一个 —— 内网模拟整条更新链路（假清单 + 真 APK），不用为了测一次更新流程
+     * 就往线上仓库推一个假版本号。正式用户这个键永远不存在，行为与原来完全一致。
+     * 写它需要 root：adb shell su -c "…/shared_prefs/update.xml"，写完 force-stop 再启动才生效。
+     */
+    private String versionUrlOverride() {
+        String s = getSharedPreferences("update", MODE_PRIVATE).getString("src", "");
+        return s == null ? "" : s.trim();
+    }
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -137,6 +150,18 @@ public class MainActivity extends Activity {
     private String remoteModelUrl = null;
     /** 网盘提取码（latest.txt 里的 MODEL_CODE，可空） */
     private String remoteModelCode = null;
+    /** 模型包直链（latest.txt 里的 MODEL_ZIP，有它才能 App 内自动下载） */
+    private String remoteModelZip = null;
+    /** 直链模型包的 sha256 与大小（可选，有就校验） */
+    private String remoteModelZipSha = null;
+    private long remoteModelZipSize = -1L;
+    /**
+     * 模型版本号（latest.txt 里的 MODEL_ZIP_VER）。有了它才能判断「手机上的模型是不是旧的」——
+     * 以前只看文件在不在，换模型老用户完全无感知。
+     */
+    private String remoteModelVer = null;
+    /** 正在后台下载模型包。 */
+    private volatile boolean modelDownloading = false;
     /** 当前显示的模型弹窗；重复触发时先关掉旧的，避免叠出两个一样的弹窗。 */
     private android.app.AlertDialog modelDialog = null;
     /** 正在导入模型（解压/拷贝）时不再弹下载引导。 */
@@ -2192,13 +2217,28 @@ public class MainActivity extends Activity {
 
     /** 解压 asmr-models.zip：取 model.int8.onnx、gemma.gguf 与 zipformer-ja/ 的 4 个文件（短名）。 */
     private void unzipModels(final Uri uri) {
+        InputStream raw;
+        try {
+            raw = getContentResolver().openInputStream(uri);
+        } catch (Exception e) {
+            appendLog("[模型] 打不开所选文件：" + e);
+            return;
+        }
+        if (raw == null) { appendLog("[模型] 打不开所选文件"); return; }
+        unzipModelsFrom(raw, displayName(uri));
+    }
+
+    /**
+     * 从任意输入流解压模型包：本地选包和 App 内自动下载共用这一段。
+     *
+     * @return 实际写出的文件数；<=0 表示这个包里没有认识的模型文件（调用方不该记版本号）
+     */
+    private int unzipModelsFrom(final InputStream raw, String label) {
         final File md = modelDir();
-        appendLog("[模型] 正在解压模型包 …");
+        appendLog("[模型] 正在解压模型包" + (label == null || label.isEmpty() ? "" : " " + label) + " …");
         setStage("当前阶段　导入模型");
         int got = 0;
-        try (InputStream raw = getContentResolver().openInputStream(uri);
-             ZipInputStream zin = new ZipInputStream(raw)) {
-            if (raw == null) throw new java.io.IOException("无法打开所选文件");
+        try (ZipInputStream zin = new ZipInputStream(raw)) {
             ZipEntry e;
             byte[] buf = new byte[1 << 20];
             while ((e = zin.getNextEntry()) != null) {
@@ -2241,20 +2281,27 @@ public class MainActivity extends Activity {
         } catch (Exception ex) {
             appendLog("[模型] 解压失败：" + ex);
             ui.post(() -> setStage("当前阶段　等待模型"));
-            return;
+            return -1;
         }
         final int n = got;
         ui.post(() -> {
             dismissModelDialog();   // 导完就把引导弹窗收掉，不让它挂在屏幕上
-            boolean ok = new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile();
+            // 判据是「这个包里真的写出了文件」，不能只查目录里模型在不在：
+            // 模型早就导入过的话，拿一个不含模型的 zip 也能判成成功。
+            boolean ok = n > 0 && new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile();
             if (ok) {
                 appendLog("[模型] 模型包导入完成（" + n + " 个文件），点「开始处理」即可");
+                setStage("当前阶段　就绪");
+            } else if (new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile()) {
+                // 包里没有模型、但旧模型还在：不能把阶段打成「等待模型」，否则界面像坏了
+                appendLog("[模型] 压缩包里没找到 model.int8.onnx / gemma.gguf（旧模型仍在，可继续用）");
                 setStage("当前阶段　就绪");
             } else {
                 appendLog("[模型] 压缩包里没找到 model.int8.onnx / gemma.gguf，请确认选的是 asmr-models.zip");
                 setStage("当前阶段　等待模型");
             }
         });
+        return n;
     }
 
     /**
@@ -3591,7 +3638,12 @@ public class MainActivity extends Activity {
         final Thread t = new Thread(() -> {
             String raw = null;
             Exception err = null;
-            for (String base : new String[]{VERSION_URL, VERSION_URL_BACKUP}) {
+            java.util.List<String> urls = new java.util.ArrayList<>();
+            String dbg = versionUrlOverride();
+            if (!dbg.isEmpty()) urls.add(dbg);   // 内网模拟时才存在
+            urls.add(VERSION_URL);
+            urls.add(VERSION_URL_BACKUP);
+            for (String base : urls) {
                 try { raw = httpGetLong(base); if (raw != null && !raw.isEmpty()) break; }
                 catch (Exception e) { err = e; }
             }
@@ -3614,11 +3666,20 @@ public class MainActivity extends Activity {
             line = line.trim();
             if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) remoteModelUrl = line.substring(10).trim();
             else if (line.regionMatches(true, 0, "MODEL_CODE=", 0, 11)) remoteModelCode = line.substring(11).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP=", 0, 10)) remoteModelZip = line.substring(10).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_SHA256=", 0, 17)) remoteModelZipSha = line.substring(17).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_VER=", 0, 14)) remoteModelVer = line.substring(14).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_SIZE=", 0, 15)) {
+                try { remoteModelZipSize = Long.parseLong(line.substring(15).trim()); } catch (Exception ignored) { }
+            }
         }
         if (mf == null || mf.version == null || mf.version.isEmpty()) return;
 
         // ① 运行脚本补丁（几百 KB）：不用重装 APK 就能修 run.sh / tokens.txt，先处理它
         maybeEnvUpdate(mf, manual);
+
+        // ①b 模型包：只有版本真的变了才提示（3.9 GB，绝不自动下）
+        maybeModelUpdate(mf, manual);
 
         // ② APK：能下就在 App 内下，下完直接拉起系统安装器，不用再跳浏览器
         String local = "";
@@ -3724,6 +3785,77 @@ public class MainActivity extends Activity {
      * 运行脚本热更新：latest.txt 的 ASSETS_URL 指向一个只含 run.sh / tokens.txt / silero_vad.onnx
      * 的小 zip。改脚本不用发 APK —— 真正踩过坑的地方（内存闸、就绪判定）都在 run.sh 里。
      */
+    /**
+     * 模型包版本检查（2026-12-03 新增的一层）。
+     *
+     * 以前只在「模型文件缺失」时才提示下载，换模型老用户完全无感知 —— 因为
+     * 判据只有「model.int8.onnx / gemma.gguf 在不在」。现在清单里带 MODEL_ZIP_VER，
+     * 跟本地记录的版本比：真的新了才弹窗，且**不自动下**（3.9 GB，必须用户点）。
+     *
+     * 老用户（模型在位但没有版本记录）先按当前线上版本「记基线」：
+     * 他们的模型就是从同一个网盘包导入的，记成当前版本是对的；这样不会让每个
+     * 老用户白下 3.9 GB，而下一个模型版本发布时照样能收到更新提示。
+     */
+    private void maybeModelUpdate(final Updater.Manifest mf, final boolean manual) {
+        final String ver = (mf.modelZipVer != null && !mf.modelZipVer.isEmpty())
+                ? mf.modelZipVer : remoteModelVer;
+        final String url = (mf.modelZipUrl != null && !mf.modelZipUrl.isEmpty())
+                ? mf.modelZipUrl : remoteModelZip;
+        maybeModelUpdate(ver, url, mf.modelZipSize, mf.modelZipSha, manual);
+    }
+
+    /** 真正的判断与弹窗；清单来源（自动检查 / 手动检查）不同，但逻辑只有这一份。 */
+    private void maybeModelUpdate(final String verIn, final String urlIn, final long sizeIn,
+                                  final String shaIn, final boolean manual) {
+        final String ver = verIn;
+        final String url = urlIn;
+        if (ver == null || ver.isEmpty() || url == null || url.isEmpty()) return;
+
+        File md = modelDir();
+        boolean has = new File(md, "gemma.gguf").isFile() && new File(md, "model.int8.onnx").isFile();
+        if (!has) return;                        // 没模型走「缺模型引导」，不走这里
+
+        final String cur = localModelVer();
+        if (cur.isEmpty()) {
+            getSharedPreferences(MPREF, MODE_PRIVATE).edit().putString("ver", ver).apply();
+            appendLog("[模型] 记录当前模型版本基线：" + ver);
+            if (manual) toast("模型版本记为 " + ver + "（老用户首次记录）");
+            return;
+        }
+        if (!versionNewer(ver, cur)) {
+            if (manual) toast("模型已是最新（" + cur + "）");
+            return;
+        }
+        if (modelDownloading || importingModels) return;
+        // 同一个模型版本只自动提示一次；手动点「检查模型更新」不受这个门槛限制
+        String lastNotify = getSharedPreferences(MPREF, MODE_PRIVATE).getString("notified", "");
+        if (!manual && ver.equals(lastNotify)) return;
+
+        StringBuilder msg = new StringBuilder();
+        msg.append("模型有新版本 ").append(ver).append("（当前 ").append(cur).append("）");
+        msg.append('\n').append('\n')
+           .append("模型包约 ")
+           .append(sizeIn > 0 ? (sizeIn / 1048576L) + " MB" : "3.9 GB")
+           .append("，分卷下载，国内镜像优先（gh-proxy.com → ghfast.top → ghproxy.net），")
+           .append("都连不上才走 GitHub 直连；中途断了会接着下。\n\n")
+           .append("建议连 WiFi，别用流量。更新期间照常可用旧模型。");
+
+        final long size = sizeIn;
+        final String sha = shaIn;
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("模型有更新");
+        b.setMessage(msg.toString());
+        b.setPositiveButton("下载并安装", (d, w) -> {
+            d.dismiss();
+            startModelDownload(url, ver, size, sha, true);
+        });
+        b.setNegativeButton("以后再说", (d, w) -> d.dismiss());
+        try {
+            getSharedPreferences(MPREF, MODE_PRIVATE).edit().putString("notified", ver).apply();
+            b.show();
+        } catch (Exception ignored) { }
+    }
+
     private void maybeEnvUpdate(final Updater.Manifest mf, final boolean manual) {
         if (mf.assetsUrl == null || mf.assetsUrl.isEmpty()
                 || mf.assetsVer == null || mf.assetsVer.isEmpty()) {
@@ -3784,9 +3916,10 @@ public class MainActivity extends Activity {
         try { return Long.parseLong(s); } catch (Exception e) { return 0; }
     }
 
-    /** 「缺模型」引导：弹窗让用户去下载页取 asmr-models.zip（地址来自 latest.txt 的 MODEL_URL）。 */
+    /** 「缺模型」引导：优先 App 内自动下载；没有直链才退回网盘页/手动导入。 */
     private void promptModelDownload() {
         if (importingModels) { toast("正在导入模型，请稍等"); return; }
+        if (modelDownloading) { toast("模型正在后台下载，进度见日志"); return; }
         dismissModelDialog();
         // 模型已在位：这个按钮改成「重新导入」入口，而不是只弹下载页
         File md0 = modelDir();
@@ -3794,38 +3927,165 @@ public class MainActivity extends Activity {
             showModelReadyDialog();
             return;
         }
-        if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {
-            showModelDlDialog(remoteModelUrl);
-            return;
-        }
+        // 现查清单再决定弹哪个：有 MODEL_ZIP 直链就给「自动下载」
         Thread t = new Thread(() -> {
-            String url = null, code = null;
-            for (String base : new String[]{VERSION_URL, VERSION_URL_BACKUP}) {
-                try {
-                    String raw = httpGetLong(base);
-                    if (raw == null) continue;
-                    for (String line : raw.split("\n")) {
-                        line = line.trim();
-                        if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) {
-                            url = line.substring(10).trim();
-                        } else if (line.regionMatches(true, 0, "MODEL_CODE=", 0, 11)) {
-                            code = line.substring(11).trim();
-                        }
-                    }
-                    if (url != null && !url.isEmpty()) break;
-                } catch (Exception ignored) { }
-            }
-            final String u = url, c = code;
+            refreshRemoteModelInfo();
             ui.post(() -> {
-                if (u != null && !u.isEmpty()) {
-                    remoteModelUrl = u;
-                    remoteModelCode = c;
-                    showModelDlDialog(u);
-                } else {
-                    startModelImport();   // 取不到线上地址就退回本地导入
-                }
+                if (remoteModelZip != null && !remoteModelZip.isEmpty()) { showModelAutoDialog(); return; }
+                if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) { showModelDlDialog(remoteModelUrl); return; }
+                startModelImport();   // 取不到线上地址就退回本地导入
             });
-        }, "model-url");
+        }, "model-manifest");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 从线上清单刷新模型相关字段（后台线程调用）：网盘页、提取码、自动下载直链与校验值。 */
+    private void refreshRemoteModelInfo() {
+        java.util.List<String> urls = new java.util.ArrayList<>();
+        String dbg = versionUrlOverride();
+        if (!dbg.isEmpty()) urls.add(dbg);   // 内网模拟时才存在
+        urls.add(VERSION_URL);
+        urls.add(VERSION_URL_BACKUP);
+        for (String base : urls) {
+            try {
+                String raw = httpGetLong(base);
+                if (raw == null || raw.isEmpty()) continue;
+                for (String line : raw.split("\n")) {
+                    line = line.trim();
+                    if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) remoteModelUrl = line.substring(10).trim();
+                    else if (line.regionMatches(true, 0, "MODEL_CODE=", 0, 11)) remoteModelCode = line.substring(11).trim();
+                    else if (line.regionMatches(true, 0, "MODEL_ZIP=", 0, 10)) remoteModelZip = line.substring(10).trim();
+                    else if (line.regionMatches(true, 0, "MODEL_ZIP_SHA256=", 0, 17)) remoteModelZipSha = line.substring(17).trim();
+                    else if (line.regionMatches(true, 0, "MODEL_ZIP_VER=", 0, 14)) remoteModelVer = line.substring(14).trim();
+                    else if (line.regionMatches(true, 0, "MODEL_ZIP_SIZE=", 0, 15)) {
+                        try { remoteModelZipSize = Long.parseLong(line.substring(15).trim()); } catch (Exception ignored) { }
+                    }
+                }
+                if (remoteModelZip != null && !remoteModelZip.isEmpty()) return;
+            } catch (Exception ignored) { }
+        }
+    }
+
+    /** 有直链时的弹窗：一个按钮下完装好，也保留「手动导入」给已经下好包的人。 */
+    private void showModelAutoDialog() {
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("下载模型（约 3.6 GB）");
+        b.setMessage("首次使用需要模型包，里面有三样东西：\n"
+                + "  · gemma.gguf　翻译模型（约 3.2 GB）\n"
+                + "  · model.int8.onnx　SenseVoice 识别（约 230 MB）\n"
+                + "  · zipformer-ja/　日语精准识别（约 170 MB）\n\n"
+                + "点「自动下载」由 App 直接下到手机并自动解压：\n"
+                + "下载走分卷（GitHub 单文件放不下 3.9 GB），国内加速镜像优先，\n"
+                + "连不上才走 GitHub 直连；中途断了会接着下。\n"
+                + "建议连 WiFi，别用流量。");
+        b.setPositiveButton("自动下载", (d, w) -> { d.dismiss(); startModelAutoDownload(); });
+        b.setNeutralButton("手动导入", (d, w) -> { d.dismiss(); startModelImport(); });
+        if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {
+            final String url = remoteModelUrl;
+            b.setNegativeButton("下载页", (d, w) -> {
+                d.dismiss();
+                if (remoteModelCode != null && !remoteModelCode.isEmpty())
+                    copyText(remoteModelCode, "提取码 " + remoteModelCode + " 已复制");
+                openUrl(url);
+            });
+        }
+        dismissModelDialog();
+        try {
+            modelDialog = b.create();
+            modelDialog.setOnDismissListener(d -> modelDialog = null);
+            modelDialog.show();
+        } catch (Exception ignored) { }
+    }
+
+    /** 模型包的暂存位置：外部私有目录（解压完即删）。 */
+    private File modelZipStaging() {
+        File d = getExternalFilesDir(null);
+        if (d == null) d = getCacheDir();
+        if (!d.isDirectory()) d.mkdirs();
+        return new File(d, "asmr-models.zip");
+    }
+
+    /** 记录已装模型版本的 prefs（判新旧只用它，不再只看「文件在不在」）。 */
+    private static final String MPREF = "model";
+
+    /** 当前手机上已装的模型版本；空 = 从旧版本升上来的，不知道装的是哪一版。 */
+    private String localModelVer() {
+        return getSharedPreferences(MPREF, MODE_PRIVATE).getString("ver", "");
+    }
+
+    /** 首次装模型：直接走清单里的分卷直链。 */
+    private void startModelAutoDownload() {
+        startModelDownload(remoteModelZip, remoteModelVer, remoteModelZipSize, remoteModelZipSha, false);
+    }
+
+    /**
+     * 模型包的下载 + 安装（首次安装与「模型有更新」共用这一段）。
+     *
+     * 下载走 Updater.downloadSplitParts：主文件后面还有 `-1.bin`、`-2.bin` 分卷，
+     * 因为 GitHub Release 单文件上限 2 GB 放不下 3.9 GB 的模型包；每卷都按
+     * gh-proxy.com → ghfast.top → ghproxy.net → 直连 GitHub 的顺序换源重试。
+     *
+     * @param url     主分卷地址
+     * @param ver     清单里的模型版本号，装完写进 prefs，下次用它判断新旧
+     * @param upgrade true = 替换现有模型（只是日志措辞不同，落盘行为一样）
+     */
+    private void startModelDownload(final String url, final String ver, final long size,
+                                    final String sha, final boolean upgrade) {
+        if (url == null || url.isEmpty()) { startModelImport(); return; }
+        if (modelDownloading) { toast("已经在下载了"); return; }
+        modelDownloading = true;
+        appendLog("[模型] 开始" + (upgrade ? "更新" : "下载") + "模型包（约 "
+                + (size > 0 ? (size / 1048576L) + " MB" : "3.9 GB")
+                + "，分卷下载，断了会续传）…");
+        setStage("当前阶段　下载模型");
+        final Thread t = new Thread(() -> {
+            final File zip = modelZipStaging();
+            String err;
+            try {
+                err = Updater.downloadSplitParts(url, zip, size, sha,
+                        line -> appendLog("[模型] " + line), () -> false);
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            if (err != null) {
+                final String msg = err;
+                modelDownloading = false;
+                ui.post(() -> {
+                    appendLog("[模型] 下载失败：" + msg);
+                    appendLog("[模型] 已下的一部分留在手机里，再点一次会接着下。");
+                    setStage("当前阶段　等待模型");
+                });
+                return;
+            }
+            ui.post(() -> appendLog("[模型] 下载完成，开始解压 …"));
+            int wrote;
+            try {
+                wrote = unzipModelsFrom(new java.io.FileInputStream(zip), zip.getName());
+                zip.delete();
+            } catch (Exception e) {
+                final String msg = e.toString();
+                ui.post(() -> appendLog("[模型] 解压失败：" + msg));
+                return;
+            } finally {
+                modelDownloading = false;
+            }
+            if (wrote <= 0) {
+                // 包里没有认识的模型文件：旧模型还在（所以「文件存在」会假绿），但版本号绝不能改，
+                // 否则下次启动会以为已经是最新、再也不提示。
+                final String cur = localModelVer();
+                ui.post(() -> appendLog("[模型] 这个包里没有模型文件，版本号保持不变（仍为 v"
+                        + (cur.isEmpty() ? "未记录" : cur) + "）"));
+                return;
+            }
+            // 解压成功才记版本号：记早了会出现「标着新版本、文件其实没换上」
+            File md = modelDir();
+            boolean ok = new File(md, "model.int8.onnx").isFile() && new File(md, "gemma.gguf").isFile();
+            if (ok && ver != null && !ver.isEmpty()) {
+                getSharedPreferences(MPREF, MODE_PRIVATE).edit().putString("ver", ver).apply();
+                ui.post(() -> appendLog("[模型] 已更新到模型版本 " + ver));
+            }
+        }, "model-download");
         t.setDaemon(true);
         t.start();
     }
@@ -3874,28 +4134,76 @@ public class MainActivity extends Activity {
     }
 
     /** 模型已在位时的入口：重新导入 / 打开下载页。 */
+    /**
+     * 模型已在位时的入口。
+     *
+     * 用列表而不用三个按钮：要放的事有「查更新 / 重新导入 / 打开下载页 / 关闭」四件，
+     * AlertDialog 只有正/中/负三个位，硬塞会丢掉一个（以前就丢过「下载页」）。
+     */
     private void showModelReadyDialog() {
+        String ver = localModelVer();
+        final String title = ver.isEmpty() ? "模型已导入" : "模型已导入（v" + ver + "）";
+        final String[] items = {"检查模型更新", "重新导入（选 asmr-models.zip）", "打开下载页", "关闭"};
         android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
-        b.setTitle("模型已导入");
-        b.setMessage("model.int8.onnx 与 gemma.gguf 都已就位，可以直接开始处理。\n\n"
-                + "需要覆盖重装时点「重新导入」，选下载好的 asmr-models.zip（或单独选那两个文件）。");
-        b.setPositiveButton("重新导入", (d, w) -> { d.dismiss(); startModelImport(); });
-        if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {
-            final String url = remoteModelUrl;
-            b.setNeutralButton("下载页", (d, w) -> {
-                d.dismiss();
-                if (remoteModelCode != null && !remoteModelCode.isEmpty())
-                    copyText(remoteModelCode, "提取码 " + remoteModelCode + " 已复制");
-                openUrl(url);
-            });
-        }
-        b.setNegativeButton("关闭", (d, w) -> d.dismiss());
+        b.setTitle(title);
+        b.setItems(items, (d, which) -> {
+            d.dismiss();
+            if (which == 0) {
+                checkModelUpdateManual();
+            } else if (which == 1) {
+                startModelImport();
+            } else if (which == 2) {
+                openModelDownloadPage();
+            }
+        });
         dismissModelDialog();
         try {
             modelDialog = b.create();
             modelDialog.setOnDismissListener(d -> modelDialog = null);
             modelDialog.show();
         } catch (Exception ignored) { }
+    }
+
+    /** 手动「检查模型更新」：现拉清单，再走同一套判断（manual=true 会绕过「只提示一次」）。 */
+    private void checkModelUpdateManual() {
+        toast("正在检查模型更新…");
+        Thread t = new Thread(() -> {
+            refreshRemoteModelInfo();
+            ui.post(() -> {
+                if (remoteModelZip == null || remoteModelZip.isEmpty()) {
+                    toast("清单里没有模型直链，暂时只能手动导入");
+                    return;
+                }
+                maybeModelUpdate(remoteModelVer, remoteModelZip, remoteModelZipSize, remoteModelZipSha, true);
+            });
+        }, "model-check");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 打开网盘下载页（拿不到网盘地址时退化为提示）。 */
+    private void openModelDownloadPage() {
+        if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {
+            if (remoteModelCode != null && !remoteModelCode.isEmpty())
+                copyText(remoteModelCode, "提取码 " + remoteModelCode + " 已复制");
+            openUrl(remoteModelUrl);
+            return;
+        }
+        toast("正在取下载页地址…");
+        Thread t = new Thread(() -> {
+            refreshRemoteModelInfo();
+            ui.post(() -> {
+                if (remoteModelUrl != null && !remoteModelUrl.isEmpty()) {
+                    if (remoteModelCode != null && !remoteModelCode.isEmpty())
+                        copyText(remoteModelCode, "提取码 " + remoteModelCode + " 已复制");
+                    openUrl(remoteModelUrl);
+                } else {
+                    toast("暂时取不到下载页地址");
+                }
+            });
+        }, "model-page");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void openUrl(String url) {

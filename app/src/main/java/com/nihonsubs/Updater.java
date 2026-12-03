@@ -49,6 +49,17 @@ public final class Updater {
     static final class Manifest {
         String version, apkUrl, apkSha, note, assetsVer, assetsUrl, assetsSha;
         long apkSize = -1L;
+
+        // ── 模型包（分卷直链）──────────────────────────────
+        // 命名与 MainActivity 里的网盘字段区分开：
+        //   MODEL_URL / MODEL_CODE   → 人工下载用的网盘页 + 提取码
+        //   MODEL_ZIP*               → App 内自动下载的分卷直链
+        /** 模型版本号，如 1.6；空表示发布方没提供，App 就不做模型自动更新。 */
+        String modelZipVer, modelZipUrl, modelZipSha;
+        /** 拼接后整包字节数；-1 表示清单里没写。 */
+        long modelZipSize = -1L;
+        /** 分卷数（仅用于日志/提示；真实卷数靠探测到「这一卷不存在」为止）。 */
+        int modelZipParts;
     }
 
     static Manifest parse(String raw) {
@@ -65,7 +76,11 @@ public final class Updater {
             else if (line.regionMatches(true, 0, "ASSETS_VER=", 0, 11)) m.assetsVer = line.substring(11).trim();
             else if (line.regionMatches(true, 0, "ASSETS_URL=", 0, 11)) m.assetsUrl = line.substring(11).trim();
             else if (line.regionMatches(true, 0, "ASSETS_SHA256=", 0, 14)) m.assetsSha = line.substring(14).trim();
-            else if (line.regionMatches(true, 0, "MODEL_URL=", 0, 10)) { /* 旧字段，MainActivity 自己解析 */ }
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_SHA256=", 0, 17)) m.modelZipSha = line.substring(17).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_SIZE=", 0, 15)) m.modelZipSize = parseLong(line.substring(15).trim());
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_PARTS=", 0, 16)) m.modelZipParts = (int) parseLong(line.substring(16).trim());
+            else if (line.regionMatches(true, 0, "MODEL_ZIP_VER=", 0, 14)) m.modelZipVer = line.substring(14).trim();
+            else if (line.regionMatches(true, 0, "MODEL_ZIP=", 0, 10)) m.modelZipUrl = line.substring(10).trim();
             else if (m.version == null && !line.contains("=")) m.version = line;
             else if (m.apkUrl == null && line.startsWith("http")) m.apkUrl = line;
         }
@@ -97,7 +112,10 @@ public final class Updater {
         String lastErr = "下载失败";
         for (int attempt = 1; attempt <= 6; attempt++) {
             Properties pm = readMeta(meta);
-            boolean canResume = pm != null && url.equals(pm.getProperty("url"))
+            // 换源续传：同一个文件在所有镜像上字节完全相同（PC 端也是这么做的 —— curl -C - 不管源），
+            // 所以这里**不要求 meta 里的 url 与本轮 url 相同**，只要求手里有强校验器 + 残片长度合理。
+            // 万一是不同内容拼错了，末尾的 sha256 会拦下来。
+            boolean canResume = pm != null
                     && pm.getProperty("validator") != null
                     && part.isFile() && part.length() > 0L
                     && (!pm.containsKey("total") || parseLong(pm.getProperty("total")) < 0
@@ -260,6 +278,189 @@ public final class Updater {
         long total = parseLong(t.substring(slash + 1).trim());
         if (start < 0 || end < start) return null;
         return new long[]{start, end, total};
+    }
+
+    // ── ①b 模型包分卷下载（主文件 + -N.bin，镜像优先）────────────
+
+    /** 取消回调：返回 true 表示用户已经点了取消。 */
+    interface Cancel { boolean cancelled(); }
+
+    /**
+     * 国内加速镜像，**顺序是 PC 端实测出来的**（见 _proto_egui/src/updater.rs 的
+     * candidate_urls 注释）：gh-proxy.com 最稳；ghfast.top 次之；ghproxy.net
+     * 实测会下到 1.3 MB 就断流。直连 GitHub 放最后兜底 —— 国内慢，但总比全失败强。
+     */
+    private static final String[] MIRRORS = {
+            "https://gh-proxy.com/",
+            "https://ghfast.top/",
+            "https://ghproxy.net/",
+    };
+
+    /**
+     * 从主地址派生候选地址：URL 里含 `https://github.com/` 时，把这一段依次拼上
+     * 各个加速前缀，最后再把直连 GitHub 放进列表兜底。不是 GitHub 的地址
+     * （网盘、自建服务器、内网测试服）不派生，原样返回。
+     */
+    static List<String> mirrorCandidates(String primary) {
+        List<String> out = new ArrayList<>();
+        if (primary == null) return out;
+        String p = primary.trim();
+        if (p.isEmpty()) return out;
+        int i = p.indexOf("https://github.com/");
+        if (i < 0) {
+            out.add(p);           // 网盘 / 自建服务器 / 内网测试服：没有镜像概念
+            return out;
+        }
+        String raw = p.substring(i);
+        // 镜像在前、直连最后：国内直连 GitHub 慢到不可用，只有镜像全挂才轮到它
+        for (String host : MIRRORS) {
+            String u = host + raw;
+            if (!out.contains(u)) out.add(u);
+        }
+        if (!out.contains(raw)) out.add(raw);
+        return out;
+    }
+
+    /** 从地址里取主机名，日志用（完整 URL 太长，一行放不下）。 */
+    private static String hostOf(String url) {
+        try {
+            String h = new java.net.URL(url).getHost();
+            return h == null ? url : h;
+        } catch (Exception e) {
+            return url;
+        }
+    }
+
+    /**
+     * 换源下载：按 mirrorCandidates 的顺序一个个试，任一个成功即返回 null。
+     * 照抄 PC 端 download_blocking 的做法 —— **主分卷也走镜像**，
+     * 只有全部镜像都失败才直连 GitHub。全部失败时把所有源的错误拼起来返回。
+     */
+    static String downloadAny(String primaryUrl, File dest, long expectSize, Log log) {
+        List<String> cands = mirrorCandidates(primaryUrl);
+        if (cands.isEmpty()) return "没有可用的下载地址";
+        StringBuilder errs = new StringBuilder();
+        for (String u : cands) {
+            log.log("下载源：" + hostOf(u));
+            String e = download(u, dest, null, expectSize, log);
+            if (e == null) return null;
+            if (errs.length() > 0) errs.append("；");
+            errs.append(hostOf(u)).append(" 失败：").append(e);
+        }
+        return "已试过 " + cands.size() + " 个源。" + errs;
+    }
+
+    /** HEAD 拿长度；拿不到（404 / 超时 / 无 Content-Length）返回 -1。 */
+    private static long headLength(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(12000);
+            c.setReadTimeout(12000);
+            c.setRequestMethod("HEAD");
+            c.setInstanceFollowRedirects(true);
+            if (c.getResponseCode() != 200) return -1L;
+            long len = c.getContentLengthLong();
+            return len > 0L ? len : -1L;
+        } catch (Exception e) {
+            return -1L;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /**
+     * 下载**分卷**模型包并拼成一个完整的 zip。返回 null 表示成功。
+     *
+     * 为什么要分卷：GitHub Release 单文件上限 2 GB，模型包约 3.9 GB 放不进去。
+     * 做法照抄 PC 端（_proto_egui/src/updater.rs 的 model_parts / download_split）：
+     * 主文件之外再切 `-1.bin`、`-2.bin`…，卷地址 = 主地址去掉 `.zip` 再拼 `-N.bin`。
+     * 卷数不在清单里写死 —— 探测到 HEAD 404 就认为到头了（PC 端同样处理）。
+     *
+     * 换源续传：同一个分卷在**所有镜像上字节完全相同**，所以某一卷在 A 镜像断了，
+     * 下一轮会依次试 A、B、C，已下的偏移接着走（download() 内的 .part + Range 逻辑）。
+     *
+     * @param primaryUrl 主分卷地址，如 https://github.com/T2887/.../asmr-models_v1.6.zip
+     * @param destZip    拼接产物（会被覆盖）
+     * @param totalSize  期望总字节数，<=0 不校验
+     * @param sha256Hex  拼接后整包的 sha256，空则不校验
+     */
+    static String downloadSplitParts(String primaryUrl, File destZip, long totalSize,
+                                     String sha256Hex, Log log, Cancel cancel) {
+        File parent = destZip.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return "无法创建下载目录";
+        File partsDir = new File(parent, destZip.getName() + ".parts");
+        if (!partsDir.isDirectory() && !partsDir.mkdirs()) return "无法创建分卷目录";
+
+        // ① 主分卷（也走镜像优先：这一卷就是整个包最大的一块）
+        File first = new File(partsDir, "00.bin");
+        String err = downloadAny(primaryUrl, first, -1L, log);
+        if (err != null) return "主分卷下载失败：" + err;
+
+        // ② 后续 .bin 分卷：探测到拿不到长度就认为分卷到头
+        String base = primaryUrl.trim();
+        if (base.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            base = base.substring(0, base.length() - 4);
+        }
+        List<File> got = new ArrayList<>();
+        got.add(first);
+        for (int i = 1; i <= 8; i++) {
+            if (cancel != null && cancel.cancelled()) return "已取消";
+            String partUrl = base + "-" + i + ".bin";
+            String chosen = null;
+            long len = -1L;
+            for (String cand : mirrorCandidates(partUrl)) {
+                long l = headLength(cand);
+                if (l > 1024L) { chosen = cand; len = l; break; }
+            }
+            if (chosen == null) break;          // 这一卷不存在 → 分卷到头
+            File p = new File(partsDir, String.format(Locale.ROOT, "%02d.bin", i));
+            log.log("第 " + i + " 卷：" + mb(len));
+            // 从探测到的那个源开始，挂了再依次试其它镜像（downloadAny 会重排顺序）
+            String e2 = downloadAny(chosen, p, len, log);
+            if (e2 != null) return "第 " + i + " 卷下载失败：" + e2;
+            got.add(p);
+        }
+
+        // ③ 按顺序拼成一个文件
+        log.log("共 " + got.size() + " 个分卷，开始拼接 …");
+        try (OutputStream out = new FileOutputStream(destZip, false)) {
+            byte[] buf = new byte[1 << 20];
+            for (File p : got) {
+                try (InputStream in = new FileInputStream(p)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+        } catch (Exception e) {
+            return "拼接分卷失败：" + e;
+        }
+
+        // ④ 体积 + 哈希双校验：镜像断流时 curl 侧可能是「正常结束」，只有校验能发现
+        long size = destZip.length();
+        if (totalSize > 1024L && size != totalSize) {
+            destZip.delete();
+            return "拼接后 " + size + " 字节，与清单 " + totalSize + " 不符";
+        }
+        if (sha256Hex != null && !sha256Hex.isEmpty()) {
+            String got2 = sha256(destZip);
+            if (!got2.equalsIgnoreCase(sha256Hex)) {
+                destZip.delete();
+                return "校验失败（sha256 对不上，分卷可能被改动或残缺）";
+            }
+        }
+        deleteTree(partsDir);
+        log.log("模型包就绪：" + mb(size));
+        return null;
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     // ── ② 环境包热更新 ────────────────────────────────────

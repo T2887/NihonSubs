@@ -1092,7 +1092,12 @@ fn cloud_chat(jp: &str, temp: f64) -> Result<String, String> {
             {"role": "user", "content": jp}
         ],
         "temperature": temp,
-        "max_tokens": 320,
+        "max_tokens": 512,
+        // 云端多数是「思考型」模型：不关思考会把 max_tokens 全烧在 reasoning_content 上，
+        // content 回来是个半截或空串。北辰 API（api.beichenapi.com）实测
+        // {"thinking":{"type":"disabled"}} 生效：completion_tokens_details.reasoning_tokens 消失、
+        // finish_reason=stop、content 直接是译文。不认这个字段的服务端只会忽略它。
+        "thinking": {"type": "disabled"},
         "stream": false
     })
     .to_string();
@@ -1134,7 +1139,19 @@ fn cloud_chat(jp: &str, temp: f64) -> Result<String, String> {
         .trim()
         .to_string();
     if txt.is_empty() {
-        return Err("云端返回空内容".to_string());
+        // 思考型模型的典型症状：max_tokens 被 reasoning_content 吃光，content 是空串。
+        // 说清楚是哪一种，别让用户只看到「空内容」去猜。
+        let rc = v["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or("");
+        let fin = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
+        if !rc.trim().is_empty() {
+            return Err(format!(
+                "云端只返回了思考内容（finish_reason={fin}，思考 {} 字），content 为空：                 该模型是思考型，需服务端支持 thinking:disabled 或换非思考模型",
+                rc.chars().count()
+            ));
+        }
+        return Err(format!("云端返回空内容（finish_reason={fin}）"));
     }
     Ok(txt)
 }

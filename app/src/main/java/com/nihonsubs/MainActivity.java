@@ -35,6 +35,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -123,6 +124,14 @@ public class MainActivity extends Activity {
     private boolean progressWasDone = false;
     private int notifiedPct = -1;
     private static final int REQ_MODEL = 1002;
+    /** 从系统文件选择器挑一个 .srt 来校对（没有刚跑完的字幕时用）。 */
+    private static final int REQ_SRT = 1005;
+    /** 翻译引擎设置（云端 API 的开关 / 地址 / Key / 模型名）。 */
+    private static final String CPREF = "cloud";
+    /** 最近一次跑出来的字幕 + 对应源文件，给「校对」用。 */
+    private volatile String lastSrtPath = null;
+    private volatile String lastMediaRef = null;
+    private TextView engineView;
     private String pendingModelName = null;
     /** 线上模型包下载地址（latest.txt 里的 MODEL_URL，换网盘只改这个文件即可） */
     private String remoteModelUrl = null;
@@ -447,6 +456,28 @@ public class MainActivity extends Activity {
             ver.addView(upd, new LinearLayout.LayoutParams((int) dp(96), (int) dp(34)));
             env.addView(ver);
         }
+        {
+            // ── 翻译引擎（本地 gemma-4-E2B / 云端 API）──
+            LinearLayout eng = new LinearLayout(this);
+            eng.setOrientation(LinearLayout.HORIZONTAL);
+            eng.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            elp.topMargin = (int) dp(2);
+            eng.setLayoutParams(elp);
+            engineView = label(engineText(), INK3, 11f);
+            eng.addView(engineView, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView setb = pill("选择", false, 34);
+            setb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            setb.setOnClickListener(v -> showTranslateSettings());
+            eng.addView(setb, new LinearLayout.LayoutParams((int) dp(96), (int) dp(34)));
+            // 整行都能点：用户反馈「没看到选本地还是云端的地方」
+            eng.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(0x18000000), null, null));
+            eng.setOnClickListener(v -> showTranslateSettings());
+            env.addView(eng);
+        }
         content.addView(env);
         enterAnim(env, 1);
 
@@ -640,7 +671,7 @@ public class MainActivity extends Activity {
 
         // ── 卡片 4：字幕预览（边跑边出，只留最新几句）──
         LinearLayout prevCard = (LinearLayout) card();
-        cardTitle(prevCard, "字幕预览");
+        cardTitle(prevCard, "字幕预览", "校对", this::openReview);
         previewScroll = new ScrollView(this);
         previewScroll.setBackground(round(SUNK, 10, CARD_LINE, 1));
         previewScroll.setPadding((int) dp(10), (int) dp(8), (int) dp(10), (int) dp(8));
@@ -1494,6 +1525,19 @@ public class MainActivity extends Activity {
             }, "model-import").start();
             return;
         }
+        if (req == REQ_SRT) {
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            String path = realPathOf(data.getData());
+            if (path == null || !new File(path).isFile()) {
+                path = uriToPath(data.getData());
+            }
+            if (path == null) {
+                appendLog("[校对] 读不到这个字幕文件（存储权限不足？）");
+                return;
+            }
+            openReviewFor(path, null);
+            return;
+        }
         if (req != REQ_PICK || res != RESULT_OK || data == null) return;
         if (data.getClipData() != null) {
             int n = data.getClipData().getItemCount();
@@ -2035,7 +2079,7 @@ public class MainActivity extends Activity {
     }
 
     /** assets 里的 run.sh 有改动时 +1，老设备靠这个戳记重新解压。 */
-    private static final String ASSETS_VER = "v23";
+    private static final String ASSETS_VER = "v25";
 
     private boolean binReady() {
         return new File(binDir(), ".assets_" + ASSETS_VER).isFile()
@@ -2580,6 +2624,14 @@ public class MainActivity extends Activity {
         pb.environment().put("ASMR_SOFTSUB", "on".equals(softSub) ? "1" : "0");
         pb.environment().put("ASMR_LANG", outLang);
         pb.environment().put("ASMR_ASR", asrMode);
+                // 云端翻译：端点/Key/模型名从设置里读，失败阈值固定 3（PC 端同名参数）
+                if (cloudOn()) {
+                    android.content.SharedPreferences cp = getSharedPreferences(CPREF, MODE_PRIVATE);
+                    pb.environment().put("ASMR_CLOUD_URL", cp.getString("url", ""));
+                    pb.environment().put("ASMR_CLOUD_KEY", cp.getString("key", ""));
+                    pb.environment().put("ASMR_CLOUD_MODEL", cp.getString("model", ""));
+                    pb.environment().put("ASMR_CLOUD_MAXFAIL", "3");
+                }
                 running = pb.start();
                 try (BufferedReader r = new BufferedReader(
                         new InputStreamReader(running.getInputStream()))) {
@@ -2599,6 +2651,10 @@ public class MainActivity extends Activity {
                     refreshQueue();
                 });
                 appendLog("[结束] 退出码 " + code + "（" + state + "）");
+                if (ok && outSrt.isFile()) {
+                    lastSrtPath = outSrt.getAbsolutePath();
+                    lastMediaRef = file;
+                }
                 idx++;
             }
         } catch (Exception e) {
@@ -2751,6 +2807,293 @@ public class MainActivity extends Activity {
         }
         actionView.setText("当前动作　" + line);
         appendLog(line);
+    }
+
+    // ── 翻译引擎设置（云端 API / 本地）─────────────────────
+    private boolean cloudOn() {
+        android.content.SharedPreferences sp = getSharedPreferences(CPREF, MODE_PRIVATE);
+        return sp.getBoolean("on", false) && !sp.getString("key", "").trim().isEmpty();
+    }
+
+    private String engineText() {
+        android.content.SharedPreferences sp = getSharedPreferences(CPREF, MODE_PRIVATE);
+        if (!sp.getBoolean("on", false)) {
+            return "翻译引擎　本地 gemma-4-E2B（离线，点此切换）";
+        }
+        if (sp.getString("key", "").trim().isEmpty()) {
+            return "翻译引擎　云端已选，但没填 API Key";
+        }
+        String m = sp.getString("model", "").trim();
+        return "翻译引擎　云端 API" + (m.isEmpty() ? "" : "（" + m + "）") + " · 失败自动回本地";
+    }
+
+    private android.widget.EditText cloudField(String v) {
+        android.widget.EditText e = new android.widget.EditText(this);
+        e.setText(v);
+        e.setTextColor(INK);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        e.setBackground(round(SUNK, 8, CARD_LINE, 1));
+        e.setPadding((int) dp(10), (int) dp(8), (int) dp(10), (int) dp(8));
+        e.setSingleLine(true);
+        return e;
+    }
+
+    private TextView fieldLab(String t) {
+        TextView v = label(t, INK3, 11f);
+        v.setPadding(0, (int) dp(8), 0, (int) dp(2));
+        return v;
+    }
+
+    /** 翻译引擎设置对话框：本地 / 云端二选一，选云端才填端点与 Key。 */
+    private void showTranslateSettings() {
+        final android.content.SharedPreferences sp = getSharedPreferences(CPREF, MODE_PRIVATE);
+        // 机型上装的多半是本地模型，默认按本地理解；云端要用户明确点一下才生效
+        final boolean startCloud = sp.getBoolean("on", false);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) dp(18);
+        box.setPadding(pad, (int) dp(8), pad, 0);
+
+        TextView tip = label("默认全离线（本地 gemma-4-E2B）。选云端要填端点与 API Key；"
+                + "云端连续 3 句失败会自动切回本地模型接着跑，任务不中断。", INK3, 12f);
+        tip.setLineSpacing(dp(3), 1f);
+        box.addView(tip);
+
+        // ── 选择：本地 / 云端 ──
+        TextView lab = label("翻译引擎", INK3, 11f);
+        lab.setPadding(0, (int) dp(10), 0, (int) dp(6));
+        box.addView(lab);
+
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView bLocal = narrowPill("本地（离线）");
+        final TextView bCloud = narrowPill("云端 API");
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        seg.addView(bLocal, slp);
+        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        slp2.leftMargin = (int) dp(8);
+        seg.addView(bCloud, slp2);
+        box.addView(seg);
+
+        final TextView hint = label("", INK3, 11.5f);
+        hint.setPadding(0, (int) dp(6), 0, 0);
+        box.addView(hint);
+
+        // ── 云端三行（选本地时置灰，让人一眼看出「不用填」）──
+        final android.widget.EditText url = cloudField(sp.getString("url",
+                "https://api.deepseek.com/v1/chat/completions"));
+        final android.widget.EditText key = cloudField(sp.getString("key", ""));
+        final android.widget.EditText model = cloudField(sp.getString("model", "deepseek-chat"));
+
+        final TextView labUrl = fieldLab("端点 URL");
+        final TextView labKey = fieldLab("API Key");
+        final TextView labModel = fieldLab("模型名");
+        box.addView(labUrl);
+        box.addView(url);
+        box.addView(labKey);
+        box.addView(key);
+        box.addView(labModel);
+        box.addView(model);
+
+        final TextView testBtn = narrowPill("试一下这把 Key");
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = (int) dp(10);
+        box.addView(testBtn, tlp);
+        final TextView testOut = label("", INK3, 11.5f);
+        testOut.setPadding(0, (int) dp(6), 0, 0);
+        box.addView(testOut);
+
+        final boolean[] wantCloud = {startCloud};
+        final Runnable[] paint = new Runnable[1];
+        paint[0] = () -> {
+            for (TextView b : new TextView[]{bLocal, bCloud}) {
+                boolean on = (b == bCloud) == wantCloud[0];
+                b.setTextColor(on ? 0xFFFFFFFF : INK2);
+                b.setBackground(on ? round(ACCENT_DEEP, 22, 0, 0) : round(SUNK, 22, CARD_LINE, 1));
+            }
+            hint.setText(wantCloud[0]
+                    ? "云端失败 3 句后自动回本地，任务不中断"
+                    : "完全离线，不联网、不花 token（默认）");
+            float a = wantCloud[0] ? 1f : 0.45f;
+            for (View v : new View[]{url, key, model, labUrl, labKey, labModel, testBtn}) {
+                v.setAlpha(a);
+                v.setEnabled(wantCloud[0]);
+            }
+            testOut.setAlpha(a);
+        };
+        paint[0].run();
+
+        bLocal.setOnClickListener(v -> {
+            wantCloud[0] = false;
+            paint[0].run();
+        });
+        bCloud.setOnClickListener(v -> {
+            wantCloud[0] = true;
+            paint[0].run();
+        });
+
+        // 试 Key：真发一句话，省得跑完整个文件才发现 Key 是错的
+        testBtn.setOnClickListener(v -> {
+            final String u = url.getText().toString().trim();
+            final String k = key.getText().toString().trim();
+            final String m = model.getText().toString().trim();
+            if (k.isEmpty()) {
+                Toast.makeText(this, "先填 API Key", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            testBtn.setEnabled(false);
+            testOut.setTextColor(INK3);
+            testOut.setText("正在请求…");
+            new Thread(() -> {
+                String res;
+                try {
+                    res = cloudProbe(u, k, m);
+                } catch (Exception e) {
+                    res = "失败：" + e.getMessage();
+                }
+                final String r2 = res;
+                runOnUiThread(() -> {
+                    testBtn.setEnabled(true);
+                    testOut.setTextColor(r2.startsWith("OK") ? 0xFF3F7F3F : 0xFFA33A2A);
+                    testOut.setText(r2);
+                });
+            }).start();
+        });
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("翻译引擎")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    sp.edit().putBoolean("on", wantCloud[0])
+                            .putString("url", url.getText().toString().trim())
+                            .putString("key", key.getText().toString().trim())
+                            .putString("model", model.getText().toString().trim())
+                            .apply();
+                    if (engineView != null) {
+                        engineView.setText(engineText());
+                    }
+                    appendLog("[设置] " + engineText().replace("\u3000", "："));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 试 Key：发一句最短的翻译，返回给人看的结论（OK / 失败原因）。 */
+    private String cloudProbe(String url, String key, String model) throws Exception {
+        String u = url.trim();
+        if (u.isEmpty()) {
+            u = "https://api.deepseek.com";
+        }
+        if (u.endsWith("/chat/completions")) {
+            // 已经是完整端点
+        } else if (u.endsWith("/v1")) {
+            u = u + "/chat/completions";
+        } else {
+            u = u.replaceAll("/+$", "") + "/v1/chat/completions";
+        }
+        org.json.JSONObject body = new org.json.JSONObject();
+        body.put("model", model.trim().isEmpty() ? "deepseek-chat" : model.trim());
+        org.json.JSONArray msgs = new org.json.JSONArray();
+        msgs.put(new org.json.JSONObject().put("role", "system")
+                .put("content", "把下面的日文翻成简体中文，只输出译文，不要解释。"));
+        msgs.put(new org.json.JSONObject().put("role", "user").put("content", "おはようございます"));
+        body.put("messages", msgs);
+        body.put("temperature", 0.1);
+        body.put("max_tokens", 64);
+        body.put("stream", false);
+
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                new java.net.URL(u).openConnection();
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(30000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setRequestProperty("Authorization", "Bearer " + key.trim());
+        java.io.OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes("UTF-8"));
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        StringBuilder sb = new StringBuilder();
+        if (is != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                sb.append(new String(buf, 0, n, "UTF-8"));
+            }
+            is.close();
+        }
+        String resp = sb.toString();
+        if (code != 200) {
+            String snip = resp.length() > 160 ? resp.substring(0, 160) : resp;
+            return "失败：HTTP " + code + " " + snip;
+        }
+        org.json.JSONObject v = new org.json.JSONObject(resp);
+        String txt = v.getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").getString("content").trim();
+        if (txt.isEmpty()) {
+            return "失败：返回内容为空";
+        }
+        return "OK：おはようございます → " + txt;
+    }
+
+    // ── 字幕校对 ─────────────────────────────────────────
+    private void openReview() {
+        if (lastSrtPath != null) {
+            File f = new File(lastSrtPath);
+            if (f.isFile()) {
+                openReviewFor(f.getAbsolutePath(), lastMediaRef);
+                return;
+            }
+        }
+        // 兜底：拿队列里当前/第一个文件推候选字幕名（.chs.srt / .ja.srt）
+        for (String p : picked) {
+            String name = new File(p).getName();
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            File dir = new File(p).getParentFile();
+            if (dir == null) {
+                continue;
+            }
+            for (String suf : new String[]{".chs.srt", ".ja.srt"}) {
+                File cand = new File(dir, stem + suf);
+                if (cand.isFile()) {
+                    openReviewFor(cand.getAbsolutePath(), p);
+                    return;
+                }
+            }
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/x-subrip", "text/plain", "application/octet-stream"});
+        try {
+            startActivityForResult(i, REQ_SRT);
+            Toast.makeText(this, "选一个 .srt 来校对（选完只能改字，不能试听）",
+                    Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            appendLog("[校对] 打不开文件选择器：" + e.getMessage());
+        }
+    }
+
+    private void openReviewFor(String srtPath, String mediaRef) {
+        Intent i = new Intent(this, ReviewActivity.class);
+        i.putExtra("srt", srtPath);
+        if (mediaRef != null) {
+            i.putExtra("media", mediaRef);
+        }
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            appendLog("[校对] 打开失败：" + e.getMessage());
+        }
     }
 
     private void finishRun() {

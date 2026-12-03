@@ -438,7 +438,30 @@ start_llama() {
 #   而识别阶段 libsherpaoffline.so 自己的峰值就有 0.5~1.4 GB。
 #   两者叠加就把 7.6 GB 顶穿（实测 MemAvailable 归 0、swap 用尽、kswapd0 96%、整机 ANR）。
 #   识别阶段让翻译服务完全不在内存里，是这次最重要的加固。
+# 云端模式下只预热、不阻塞：翻译走云端 API，Rust 侧连续失败到阈值会自己切回本地，
+# 那时本地模型若还没加载完，Rust 会先等端口（wait_local_up）。所以这里不能等 180 秒。
+start_llama_bg() {
+    cd "$LLAMA_DIR" || return 1
+    if port_listening; then
+        echo "      -> 端口 $PORT 已有翻译服务在跑，直接复用"
+        return 0
+    fi
+    rm -f "$LLAMA_DIR/llama.log"
+    nohup $NICE $TASKSET "$BIN_LLAMA" --model "$MODEL_DIR/gemma.gguf" \
+        --host 127.0.0.1 --port $PORT -c 4096 -np 1 \
+        --no-webui --metrics -t $LLAMA_THREADS \
+        > "$LLAMA_DIR/llama.log" 2>&1 < /dev/null &
+    echo "      -> 本地模型后台加载中（不阻塞，云端失败时接管）"
+}
+
 ensure_translator() {
+if [ "$LANG_JA" != "1" ] && [ -n "$ASMR_CLOUD_URL" ] && [ -n "$ASMR_CLOUD_KEY" ]; then
+    echo "[3/4] 云端翻译模式（模型 $ASMR_CLOUD_MODEL）：本地模型后台预热"
+    start_llama_bg
+    LP=$(llama_pid)
+    [ -n "$LP" ] && echo "$LP" > "$LLAMA_DIR/_llama.pid"
+    return 0
+fi
 # 仅日文字幕模式：完全不启动翻译服务（省 2 GB 内存，也省掉整段翻译时间）
 if [ "$LANG_JA" = "1" ]; then
     # 上一轮任务留下的翻译服务如果还驻留着，这里顺手关掉：
@@ -610,6 +633,25 @@ recognize() {
     done
 }
 
+# ── 翻译进程包装：云端降级要让人看见 ───────────────────────────
+# 原来三处都写成 "$BIN_MT" ... 2>&1 | tail -3，只留最后 3 行；
+# 云端连挂时最关键的「[云端] 第 1/3 次失败：…」「连续失败，切换到本地」全被吞掉，
+# 用户只看到字幕里一堆 [未译]，不知道该去改 Key。这里落一份全文再挑行回显。
+mt_run() {
+    _mtout="$W/_mt.out"
+    : > "$_mtout"
+    "$@" >> "$_mtout" 2>&1
+    tail -3 "$_mtout"
+    if grep -q '\[云端\] 连续失败' "$_mtout"; then
+        _why=$(grep '\[云端\] 第 1/' "$_mtout" | head -1 | sed 's/^\[云端\] *//')
+        echo "     -> 云端不可用：$_why"
+        echo "     -> 已切本地模型继续（要看全部日志：$W/_mt.out）"
+    fi
+    if grep -q '翻译失败' "$_mtout"; then
+        echo "     -> 本机模型也失败，请查看 $W/_mt.out"
+    fi
+}
+
 # ── 融合：zipformer 全片主车道 + 哑窗/空窗 SenseVoice 补车道 ──
 if [ "$ASR_KIND" = "fused" ]; then
     : > "$W/asr.err"
@@ -658,8 +700,8 @@ if [ "$ASR_KIND" = "fused" ]; then
         rm -f "$W/_mt_progress"; : > "$PREVIEW"
         echo "[4/4] 融合翻译并写字幕（zipformer 保留 + SenseVoice 补漏）..."
         ASMR_PROGRESS="$W/_mt_progress" ASMR_PREVIEW="$PREVIEW" \
-        "$BIN_MT" "$ZIP_TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG \
-            --backfill "$SV_TXT" --total-win $NSEG 2>&1 | tail -3
+        mt_run "$BIN_MT" "$ZIP_TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG \
+            --backfill "$SV_TXT" --total-win $NSEG
     else
         # 无哑窗/空窗：zipformer 结果即最终（省 SenseVoice 全片）
         echo "      -> 无哑窗/空窗，直接采用 zipformer 主车道"
@@ -667,7 +709,7 @@ if [ "$ASR_KIND" = "fused" ]; then
         rm -f "$W/_mt_progress"; : > "$PREVIEW"
         echo "[4/4] 翻译并写字幕..."
         ASMR_PROGRESS="$W/_mt_progress" ASMR_PREVIEW="$PREVIEW" \
-        "$BIN_MT" "$ZIP_TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG 2>&1 | tail -3
+        mt_run "$BIN_MT" "$ZIP_TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG
     fi
 else
     # ── 单车道（zipformer 或 SenseVoice）──
@@ -686,7 +728,7 @@ else
     rm -f "$W/_mt_progress"; : > "$PREVIEW"
     echo "[4/4] 翻译并写字幕..."
     ASMR_PROGRESS="$W/_mt_progress" ASMR_PREVIEW="$PREVIEW" \
-    "$BIN_MT" "$TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG 2>&1 | tail -3
+    mt_run "$BIN_MT" "$TXT" "$OUT" --port $PORT --seg-sec $SEG_SEC --lead $LEAD_SEC $MT_FLAG
 fi
 
 # ── 软字幕：把 srt 当字幕轨封进 mkv ──────────────────────────────

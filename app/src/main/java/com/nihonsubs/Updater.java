@@ -206,7 +206,9 @@ public final class Updater {
         return lastErr;
     }
 
+    /** 小文件（脚本补丁只有十几 KB）用 KB 显示，否则进度会一直停在「0.0 MB / 0.0 MB」。 */
     private static String mb(long bytes) {
+        if (bytes < 1048576L) return String.format(Locale.ROOT, "%.0f KB", bytes / 1024.0);
         return String.format(Locale.ROOT, "%.1f MB", bytes / 1048576.0);
     }
 

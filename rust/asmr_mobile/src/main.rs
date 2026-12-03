@@ -28,7 +28,9 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::exit;
+use std::process::{exit, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// 与 PC 端 `light_translate.py` 的 SYSTEM 完全一致。
@@ -1009,6 +1011,185 @@ fn finish_zh(jp: &str, raw: &str) -> Result<String, ZhErr> {
     Ok(keep_marks(jp, &out))
 }
 
+/// 云端翻译的提示词（照 PC 端 light_translate.py 的 CLOUD_SYSTEM_ASMR）。
+/// 面向通用大模型写：短句、口语、拟声词音效化、忠实性描写而不是省略回避。
+const CLOUD_SYSTEM: &str = "你是成人向音声作品的字幕译员，把日语翻译成简体中文。\n\
+只输出一行译文，不要序号、不要引号、不要解释、不要保留日文。\n\
+口语化，不要翻译腔；保留原句的情绪和语气；句子要短。\n\
+拟声词（ぺろ/ちゅ/れろ 等）译成对应的中文音效词，如 舔弄声、啾、咕啾、咻、噗嗤，\n\
+不要译成「好可爱」「舒服」这类评价词。\n\
+性描写要忠实译出，不要淡化、不要用省略号回避。\n\
+句末不加句号。";
+
+struct CloudCfg {
+    url: String,
+    key: String,
+    model: String,
+    maxfail: u32,
+}
+
+/// 云端配置只读一次（run.sh 通过环境变量传进来，App 设置里填的）。
+fn cloud_cfg() -> Option<&'static CloudCfg> {
+    static CFG: OnceLock<Option<CloudCfg>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let url = env::var("ASMR_CLOUD_URL").unwrap_or_default().trim().to_string();
+        let key = env::var("ASMR_CLOUD_KEY").unwrap_or_default().trim().to_string();
+        if url.is_empty() || key.is_empty() {
+            return None;
+        }
+        // 端点允许只填域名或 /v1，这里补全成 /v1/chat/completions（同 PC 端 _chat_url）
+        let url = if url.ends_with("/chat/completions") {
+            url
+        } else if url.ends_with("/v1") {
+            format!("{url}/chat/completions")
+        } else {
+            format!("{}/v1/chat/completions", url.trim_end_matches('/'))
+        };
+        let model = env::var("ASMR_CLOUD_MODEL")
+            .unwrap_or_else(|_| "deepseek-chat".to_string())
+            .trim()
+            .to_string();
+        let maxfail = env::var("ASMR_CLOUD_MAXFAIL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(3);
+        Some(CloudCfg { url, key, model, maxfail })
+    })
+    .as_ref()
+}
+
+static CLOUD_FAILS: AtomicU32 = AtomicU32::new(0);
+static CLOUD_OFF: AtomicU32 = AtomicU32::new(0);
+
+fn cloud_active() -> bool {
+    cloud_cfg().is_some() && CLOUD_OFF.load(Ordering::SeqCst) == 0
+}
+
+/// 累计失败；到阈值就永久切本地（PC 端 _note_remote_fail 同样语义）。
+fn cloud_note_fail(msg: &str) {
+    let n = CLOUD_FAILS.fetch_add(1, Ordering::SeqCst) + 1;
+    let max = cloud_cfg().map(|c| c.maxfail).unwrap_or(3);
+    eprintln!("[云端] 第 {n}/{max} 次失败：{msg}");
+    if n >= max {
+        CLOUD_OFF.store(1, Ordering::SeqCst);
+        eprintln!("[云端] 连续失败，切换到本地模型继续…");
+    }
+}
+
+/// 走 curl 打云端（设备自带 /system/bin/curl，不引 TLS 依赖）。
+/// 请求体/响应都落 ASMR_WORK（App 私有 bin 目录），避免 /tmp 权限问题。
+fn cloud_chat(jp: &str, temp: f64) -> Result<String, String> {
+    let cfg = cloud_cfg().ok_or_else(|| "云端未配置".to_string())?;
+    let dir = env::var("ASMR_WORK")
+        .unwrap_or_else(|_| env::temp_dir().to_string_lossy().into_owned());
+    let req_path = format!("{dir}/_cloud_req.json");
+    let resp_path = format!("{dir}/_cloud_resp.json");
+    let body = json!({
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": CLOUD_SYSTEM},
+            {"role": "user", "content": jp}
+        ],
+        "temperature": temp,
+        "max_tokens": 320,
+        "stream": false
+    })
+    .to_string();
+    fs::write(&req_path, &body).map_err(|e| format!("写云端请求体失败: {e}"))?;
+    let _ = fs::remove_file(&resp_path);
+
+    let out = Command::new("/system/bin/curl")
+        .arg("-sS")
+        .arg("-m")
+        .arg("90")
+        .arg("-o")
+        .arg(&resp_path)
+        .arg("-w")
+        .arg("%{http_code}")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", cfg.key))
+        .arg("--data-binary")
+        .arg(format!("@{req_path}"))
+        .arg(&cfg.url)
+        .output()
+        .map_err(|e| format!("起 curl 失败: {e}"))?;
+
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let raw = fs::read_to_string(&resp_path).unwrap_or_default();
+    if code != "200" {
+        let snippet: String = raw.chars().take(160).collect();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "HTTP {code}{}{snippet}",
+            if err.is_empty() { " ".to_string() } else { format!("（{err}）") }
+        ));
+    }
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("云端响应不是 JSON: {e}"))?;
+    let txt = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if txt.is_empty() {
+        return Err("云端返回空内容".to_string());
+    }
+    Ok(txt)
+}
+
+/// 探一次 /health：模型真正可服务才返回 true。
+///
+/// ★ 为什么不能只看 TCP 端口（2026-12-03 真机实测踩到的坑）：
+///   llama-server 加载权重时端口**已经**在 LISTEN，此时请求会返回
+///   HTTP 200 + {"error":{"message":"Loading model",...}}。
+///   原来 wait_local_up 只做 TcpStream::connect 判活，端口一通就立刻返回，
+///   于是降级后头几句全打在「还在加载」上，3 次重试 400/800ms 内根本等不到
+///   模型就绪 → 整片字幕被写成 [未译]。实测日志：
+///     [云端] 连续失败，切换到本地模型继续…
+///     [1] 翻译失败（已重试 3 次）: 响应里没有 choices[0].message.content:
+///         "{\"error\":{\"message\":\"Loading model\",\"type\":\"unavailable_error\",\"code\":503}}"
+fn health_ok(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    let mut sock = match TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    if sock.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    sock.flush().ok();
+    let mut raw = Vec::new();
+    if sock.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    // 只有 body 里出现 "ok" 且不含 Loading model 才算真就绪
+    text.contains("\"status\":\"ok\"") && !text.contains("Loading model")
+}
+
+/// 云端刚降级时本地服务可能还在加载：等到 /health 真的 ok（最多 secs 秒）。
+fn wait_local_up(port: u16, secs: u64) {
+    for i in 0..secs {
+        if health_ok(port) {
+            if i > 0 {
+                eprintln!("[云端] 本地模型已就绪（等了 {i}s）");
+            }
+            return;
+        }
+        if i == 0 {
+            eprintln!("[云端] 等本地模型加载完成（端口通了不代表能翻译，要看 /health）…");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!("[云端] 等了 {secs}s 本地模型仍未就绪，继续尝试");
+}
+
 /// 单句翻译：chat 接口 + 质量闸。
 fn translate_one(port: u16, jp: &str, temp: f64) -> Result<String, String> {
     let raw = chat_once(port, jp, temp)?;
@@ -1024,16 +1205,67 @@ const ERR_TAIL: &str = "__TAIL_HALLUC__";
 
 fn translate_retry(port: u16, jp: &str) -> Result<String, String> {
     let mut last = String::from("未知错误");
-    for attempt in 0..3u64 {
+    // 云端一旦降级，后面所有句子都走本地；第一次本地请求前先确认端口能连。
+    let mut local_checked = false;
+    let max_cloud = cloud_cfg().map(|c| c.maxfail).unwrap_or(3);
+    let mut cloud_tries = 0u32;
+    let mut attempt = 0u32;
+    let mut guard = 0u32;
+    // ★ 云端失败不占本地重试次数（2026-12-03 设备实测 bug，已修）：
+    //   原来云端和本地共用 attempt < 3 的同一个预算。云端连挂 3 次就把预算烧光，
+    //   第 3 次失败时虽然已经置 CLOUD_OFF（本该切本地），但循环也就此结束，
+    //   这一句直接上抛 Err → 字幕里落一条 [未译]。
+    //   实测证据（ja30x.mp4，端点填 127.0.0.1:1 强制拒连）：
+    //     [云端] 第 3/3 次失败 → [云端] 连续失败，切换到本地模型继续…
+    //     [1] 翻译失败（已重试 3 次）: HTTP 000（curl: (7) …Connection refused）
+    //     → 4 条字幕全是 [未译] 日文原文。
+    //   现在云端有独立预算（max_cloud，用完即转本地），本地仍然有自己的 3 次。
+    while guard < 32 {
+        guard += 1;
         let temp = if attempt == 0 { 0.1 } else { 0.3 };
+        if cloud_active() && cloud_tries < max_cloud {
+            cloud_tries += 1;
+            let r: Result<String, String> = match cloud_chat(jp, temp) {
+                Ok(t) => {
+                    CLOUD_FAILS.store(0, Ordering::SeqCst);
+                    finish_zh(jp, &t).map_err(|e| match e {
+                        ZhErr::Tail => ERR_TAIL.to_string(),
+                        ZhErr::Bad(m) => m,
+                    })
+                }
+                Err(e) => {
+                    cloud_note_fail(&e);
+                    Err(e)
+                }
+            };
+            match r {
+                Ok(t) if !t.trim().is_empty() => return Ok(t),
+                Ok(_) => last = "模型返回空".to_string(),
+                Err(e) => last = e,
+            }
+            // 云端这一轮不计入 attempt：下一轮云端预算若已用尽，就从 attempt=0 走本地。
+            continue;
+        }
+        if !local_checked {
+            local_checked = true;
+            if cloud_cfg().is_some() {
+                wait_local_up(port, 180);
+            }
+        } else if last.contains("Loading model") {
+            // 模型还在加载（llama-server 此时端口已开，响应是 503 Loading model）：
+            // 不消耗重试次数，等就绪再来一次。
+            wait_local_up(port, 180);
+        }
         match translate_one(port, jp, temp) {
             Ok(t) if !t.trim().is_empty() => return Ok(t),
             Ok(_) => last = "模型返回空".to_string(),
             Err(e) => last = e,
         }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(400 * (attempt + 1)));
+        attempt += 1;
+        if attempt >= 3 {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(400 * attempt as u64));
     }
     Err(last)
 }
